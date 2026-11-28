@@ -1,0 +1,23 @@
+# Environments
+.venv/
+venv/
+.env
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+build/
+dist/
+*.egg-info/
+
+# Logs
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Experiment outputs (keep the directory, ignore generated artifacts)
+experiments/results/*
+!experiments/results/.gitkeep
