@@ -30,12 +30,73 @@ Trusted horizon ``H = `` length of the leading run of trusted leads from ``h = 1
 
 from __future__ import annotations
 
+import bisect
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 import numpy as np
 
-__all__ = ["ZoneTrustState", "ZoneTrustGate", "MultiZoneTrustGate"]
+__all__ = ["_SortedRollingWindow", "ZoneTrustState", "ZoneTrustGate", "MultiZoneTrustGate"]
+
+
+class _SortedRollingWindow:
+    """Fixed-capacity FIFO window backed by a sorted list for O(1) quantiles."""
+
+    __slots__ = ("maxlen", "_fifo", "_sorted")
+
+    def __init__(self, maxlen: int) -> None:
+        if maxlen < 1:
+            raise ValueError(f"maxlen must be >= 1, got {maxlen}")
+        self.maxlen = int(maxlen)
+        self._fifo: deque[float] = deque()
+        self._sorted: list[float] = []
+
+    def __len__(self) -> int:
+        return len(self._fifo)
+
+    def __bool__(self) -> bool:
+        return bool(self._fifo)
+
+    def __iter__(self) -> Iterator[float]:
+        return iter(self._fifo)
+
+    def append(self, value: float) -> None:
+        val = float(value)
+        if len(self._fifo) == self.maxlen:
+            old = self._fifo.popleft()
+            idx = bisect.bisect_left(self._sorted, old)
+            del self._sorted[idx]
+        self._fifo.append(val)
+        bisect.insort(self._sorted, val)
+
+    def clear(self) -> None:
+        self._fifo.clear()
+        self._sorted.clear()
+
+    def percentile(self, q: float) -> float:
+        """Exact NumPy linear-interpolation percentile for ``q`` in ``[0, 100]``."""
+        n = len(self._sorted)
+        if n == 0:
+            raise ValueError("Cannot compute percentile of an empty window")
+        if n == 1:
+            return self._sorted[0]
+        pos = (q / 100.0) * (n - 1)
+        lo = int(pos)
+        hi = min(lo + 1, n - 1)
+        return self._sorted[lo] + (pos - lo) * (self._sorted[hi] - self._sorted[lo])
+
+    def quantile(self, p: float) -> float:
+        """Exact NumPy linear-interpolation quantile for ``p`` in ``[0, 1]``."""
+        n = len(self._sorted)
+        if n == 0:
+            raise ValueError("Cannot compute quantile of an empty window")
+        if n == 1:
+            return self._sorted[0]
+        pos = p * (n - 1)
+        lo = int(pos)
+        hi = min(lo + 1, n - 1)
+        return self._sorted[lo] + (pos - lo) * (self._sorted[hi] - self._sorted[lo])
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,21 +139,29 @@ class ZoneTrustGate:
 
     def reset(self) -> None:
         """Clear all windows, histories and freeze state."""
-        self.windows: list[deque[float]] = [deque(maxlen=self.window_size) for _ in range(self.h_max)]
+        self.windows: list[_SortedRollingWindow] = [
+            _SortedRollingWindow(self.window_size) for _ in range(self.h_max)
+        ]
         self.violations: list[deque[bool]] = [deque(maxlen=3) for _ in range(self.h_max)]
         self.trusted = np.ones(self.h_max, dtype=bool)
         self.window_frozen = False
         self.steps_frozen = 0
         self.consecutive_good_steps = 0
+        self._cached_thresholds = np.full(self.h_max, self.min_threshold, dtype=np.float64)
+        self._thresholds_dirty = [False] * self.h_max
 
     def thresholds(self) -> np.ndarray:
         """Current per-lead thresholds from the calibration windows."""
-        return np.array(
-            [
-                max(self.min_threshold, float(np.percentile(w, self.percentile))) if w else self.min_threshold
-                for w in self.windows
-            ]
-        )
+        for h in range(self.h_max):
+            if self._thresholds_dirty[h]:
+                w = self.windows[h]
+                self._cached_thresholds[h] = (
+                    max(self.min_threshold, w.percentile(self.percentile))
+                    if w
+                    else self.min_threshold
+                )
+                self._thresholds_dirty[h] = False
+        return self._cached_thresholds.copy()
 
     def update(self, actual: float, matured_forecasts: np.ndarray) -> ZoneTrustState:
         """Score ``matured_forecasts`` (shape ``(h_max,)``, NaN = none) against ``actual``."""
@@ -131,6 +200,7 @@ class ZoneTrustGate:
         if not self.window_frozen:
             for h in np.flatnonzero(scored):
                 self.windows[h].append(float(errors[h]))
+                self._thresholds_dirty[h] = True
 
         horizon = int(np.argmin(new_trusted)) if not new_trusted.all() else self.h_max
         return ZoneTrustState(

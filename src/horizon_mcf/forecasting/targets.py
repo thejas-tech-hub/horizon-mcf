@@ -40,7 +40,7 @@ from horizon_mcf.contracts import (
     ZoneGateSnapshot,
 )
 from horizon_mcf.forecasting.rls import MultiZoneRLSForecaster
-from horizon_mcf.forecasting.trust_gate import MultiZoneTrustGate
+from horizon_mcf.forecasting.trust_gate import MultiZoneTrustGate, _SortedRollingWindow
 
 __all__ = ["ACINewsvendorBuffer", "HorizonStage1Planner"]
 
@@ -72,7 +72,7 @@ class ACINewsvendorBuffer:
     def reset(self) -> None:
         """Clear residuals, pending predictions and coverage statistics."""
         self.alpha = self.alpha_target
-        self.residuals: deque[float] = deque(maxlen=self.window)
+        self.residuals: _SortedRollingWindow = _SortedRollingWindow(self.window)
         self._demand: deque[float] = deque(maxlen=self.tau)  # last tau observed demands
         # (due step count, predicted cumulative demand, buffer used when predicting)
         self._pending: deque[tuple[int, float, float]] = deque()
@@ -106,7 +106,7 @@ class ACINewsvendorBuffer:
 
         # 2) Buffer for the new prediction (0.0 during warm-up).
         if self.residuals:
-            self.buffer = max(0.0, float(np.quantile(np.fromiter(self.residuals, float), 1.0 - self.alpha)))
+            self.buffer = max(0.0, self.residuals.quantile(1.0 - self.alpha))
         else:
             self.buffer = 0.0
 

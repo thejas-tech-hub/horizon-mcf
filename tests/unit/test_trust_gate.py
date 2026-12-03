@@ -6,7 +6,11 @@ import numpy as np
 import pytest
 
 from horizon_mcf.forecasting.rls import MultiZoneRLSForecaster, PerLeadRLSForecaster
-from horizon_mcf.forecasting.trust_gate import MultiZoneTrustGate, ZoneTrustGate
+from horizon_mcf.forecasting.trust_gate import (
+    MultiZoneTrustGate,
+    ZoneTrustGate,
+    _SortedRollingWindow,
+)
 
 H = 5
 ACTUAL = 100.0
@@ -258,3 +262,29 @@ def test_multizone_gate_shapes() -> None:
     assert len(sts) == 2 and sts[1].trusted_horizon == H
     with pytest.raises(ValueError):
         g.update(np.array([10.0]), np.full((2, H), 1.0))
+
+
+def test_sorted_rolling_window_matches_numpy_percentile() -> None:
+    rng = np.random.default_rng(2026)
+    percentiles = (0.0, 1.0, 10.0, 25.0, 50.0, 75.0, 90.0, 95.0, 99.0, 100.0)
+
+    # Edge lengths n = 1, 2, 300 and evictions well past maxlen=300 (including duplicates).
+    win = _SortedRollingWindow(maxlen=300)
+    stream = np.concatenate(
+        [
+            rng.normal(loc=5.0, scale=3.0, size=295),
+            np.array([5.0, 5.0, 5.0, 1.0, 1.0]),
+            rng.exponential(scale=4.0, size=350),
+        ]
+    )
+    check_lengths = {1, 2, 3, 10, 50, 299, 300, 301, 450, len(stream)}
+    for idx, val in enumerate(stream, start=1):
+        win.append(float(val))
+        if idx in check_lengths:
+            ref = stream[max(0, idx - 300) : idx]
+            assert len(win) == len(ref)
+            for q in percentiles:
+                assert win.percentile(q) == pytest.approx(float(np.percentile(ref, q)), abs=1e-12)
+                assert win.quantile(q / 100.0) == pytest.approx(
+                    float(np.quantile(ref, q / 100.0)), abs=1e-12
+                )
