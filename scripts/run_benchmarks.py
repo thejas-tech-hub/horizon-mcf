@@ -38,12 +38,19 @@ def _discover_scenarios(steps: int) -> dict[str, Any]:
     try:
         from horizon_mcf.simulator import scenarios as scen_mod
 
-        for attr in ("build_scenarios", "get_scenarios", "make_scenarios"):
+        for attr in (
+            "get_benchmark_scenarios",
+            "build_scenarios",
+            "get_scenarios",
+            "make_scenarios",
+        ):
             builder = getattr(scen_mod, attr, None)
             if callable(builder):
                 loaded = builder()
                 if isinstance(loaded, dict) and loaded:
                     return loaded
+                if isinstance(loaded, (list, tuple)) and loaded:
+                    return {str(getattr(s, "name", f"scenario_{i}")): s for i, s in enumerate(loaded)}
         for attr in ("SCENARIOS", "SCENARIO_REGISTRY"):
             registry = getattr(scen_mod, attr, None)
             if isinstance(registry, dict) and registry:
@@ -160,50 +167,47 @@ def _discover_controllers() -> dict[str, Callable[[], BaseAllocator]]:
     except ImportError:
         pass
 
-    # 2. Real Stage 1 + ablations (forecasting/targets.py once merged)
+    # 2. Real Stage 1 + Fixed-H0..Fixed-H5 ablations (forecasting/targets.py)
     has_real_stage1 = False
     try:
-        from horizon_mcf.forecasting import targets as targets_mod
+        from horizon_mcf.forecasting.targets import HorizonStage1Planner
 
-        horizon_cls = getattr(targets_mod, "HorizonStage1Planner", None)
-        if horizon_cls is not None:
-            has_real_stage1 = True
-            controllers["HORIZON-MCF"] = lambda cls=horizon_cls: HorizonMCFController(
-                cls(), MinCostFlowDispatcher()
-            )
-
-        fixed_cls = getattr(targets_mod, "FixedHorizonPlanner", None) or getattr(
-            targets_mod, "FixedHorizonStage1Planner", None
+        has_real_stage1 = True
+        controllers["HORIZON-MCF"] = lambda cls=HorizonStage1Planner: HorizonMCFController(
+            cls(), MinCostFlowDispatcher()
         )
-        if fixed_cls is not None:
-            for h in range(6):
-                controllers[f"FixedH={h}"] = (
-                    lambda cls=fixed_cls, horizon=h: HorizonMCFController(
-                        cls(horizon=horizon), MinCostFlowDispatcher()
-                    )
+        for h in range(6):
+            controllers[f"Fixed-H{h}"] = (
+                lambda cls=HorizonStage1Planner, horizon=h: HorizonMCFController(
+                    cls(forced_horizon=horizon), MinCostFlowDispatcher()
                 )
-
-        for name, candidates in (
-            ("CUSUM", ("CUSUMStage1Planner", "CUSUMPlanner")),
-            ("FastRLS", ("FastRLSStage1Planner", "FastRLSPlanner")),
-        ):
-            for attr in candidates:
-                cls = getattr(targets_mod, attr, None)
-                if cls is not None:
-                    controllers[name] = lambda c=cls: HorizonMCFController(
-                        c(), MinCostFlowDispatcher()
-                    )
-                    break
+            )
     except ImportError:
         pass
 
-    # 3. StubStage1 fallback (always available for smoke checks before Stage 1 merges)
+    # 3. Stage 1 ablation planners (forecasting/ablations.py)
+    try:
+        from horizon_mcf.forecasting.ablations import (
+            CUSUMResetPlanner,
+            FastAdaptingRLSPlanner,
+        )
+
+        controllers["FastRLS"] = lambda cls=FastAdaptingRLSPlanner: HorizonMCFController(
+            cls(), MinCostFlowDispatcher()
+        )
+        controllers["CUSUMReset"] = lambda cls=CUSUMResetPlanner: HorizonMCFController(
+            cls(), MinCostFlowDispatcher()
+        )
+    except ImportError:
+        pass
+
+    # 4. StubStage1 fallback (only if real Stage 1 is not yet available)
     if not has_real_stage1:
         controllers["StubStage1"] = lambda: HorizonMCFController(
             StubStage1Planner(), MinCostFlowDispatcher()
         )
 
-    # 4. Clairvoyant Oracle (once merged in simulator.scenarios / oracle / baselines)
+    # 5. Clairvoyant Oracle (once merged in simulator.scenarios / oracle / baselines)
     for mod_path in (
         "horizon_mcf.simulator.scenarios",
         "horizon_mcf.simulator.oracle",
@@ -306,6 +310,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional subset of scenario names to run.",
     )
     parser.add_argument(
+        "--controllers",
+        nargs="+",
+        default=None,
+        help="Optional subset of controller names to run.",
+    )
+    parser.add_argument(
         "--steps",
         type=int,
         default=300,
@@ -350,7 +360,17 @@ def main(argv: list[str] | None = None) -> int:
     else:
         scenarios = all_scenarios
 
-    controllers = _discover_controllers()
+    all_controllers = _discover_controllers()
+    if args.controllers:
+        unknown_ctrl = [c for c in args.controllers if c not in all_controllers]
+        if unknown_ctrl:
+            parser.error(
+                f"Unknown controller(s): {unknown_ctrl}. "
+                f"Available: {list(all_controllers.keys())}"
+            )
+        controllers = {name: all_controllers[name] for name in args.controllers}
+    else:
+        controllers = all_controllers
     output_dir = (
         args.output
         if args.output is not None
