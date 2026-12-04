@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from pettingzoo.test import parallel_api_test
 
-from horizon_mcf.contracts import DemandGenerator, DispatchAction, TransitBatch
+from horizon_mcf.contracts import DemandGenerator, DispatchAction, StepMetrics, TransitBatch
 from horizon_mcf.simulator.demand import DemandScenario, PoissonDemandGenerator
 from horizon_mcf.simulator.env import FleetEnv
 
@@ -53,7 +53,8 @@ def test_seeded_rollouts_match_bit_for_bit_through_both_apis() -> None:
     planner_env, parallel_env = make_env(), make_env()
     _, planner_infos = planner_env.reset(seed=240)
     _, parallel_infos = parallel_env.reset(seed=240)
-    assert pickle.dumps(planner_infos) == pickle.dumps(parallel_infos)
+    assert planner_infos == parallel_infos
+    assert pickle.dumps(planner_env.current_state) == pickle.dumps(parallel_env.current_state)
 
     for step in range(100):
         agents = parallel_env.agents.copy()
@@ -66,7 +67,7 @@ def test_seeded_rollouts_match_bit_for_bit_through_both_apis() -> None:
         observations, rewards, terminations, truncations, infos = parallel_env.step(actions)
         info = infos[agents[0]]
         assert pickle.dumps((state, metrics)) == pickle.dumps(
-            (info["fleet_state"], info["step_metrics"])
+            (parallel_env.current_state, info["step_metrics"])
         )
         assert sum(rewards.values()) == metrics.requests_served
         assert terminations == dict.fromkeys(agents, False)
@@ -78,6 +79,34 @@ def test_seeded_rollouts_match_bit_for_bit_through_both_apis() -> None:
             assert "true_demand" not in observation
 
     assert parallel_env.step({}) == ({}, {}, {}, {}, {})
+
+
+def test_pettingzoo_infos_expose_only_step_and_aggregate_metrics() -> None:
+    env = FleetEnv(max_cycles=1)
+    with pytest.raises(RuntimeError, match="Reset"):
+        _ = env.current_state
+
+    observations, infos = env.reset(seed=37)
+    agents = env.agents.copy()
+    assert infos == {agent: {"step": 0} for agent in agents}
+    assert all("true_demand" not in obs for obs in observations.values())
+
+    initial = env.current_state
+    assert initial.to_observation() is env.observation
+    assert initial.true_demand.shape == (env.num_zones,)
+    assert not initial.true_demand.flags.writeable
+    with pytest.raises(AttributeError):
+        setattr(env, "current_state", initial)
+
+    actions = dict(zip(agents, np.diag(env.observation.idle_vehicles)))
+    observations, _, _, _, infos = env.step(actions)
+    metrics = infos[agents[0]]["step_metrics"]
+    assert isinstance(metrics, StepMetrics)
+    assert metrics.step == 0
+    assert metrics.requests_arrived == initial.true_demand.sum()
+    assert infos == {agent: {"step": 1, "step_metrics": metrics} for agent in agents}
+    assert all("true_demand" not in obs for obs in observations.values())
+    assert env.current_state.observation.step == 1
 
 
 @pytest.mark.parametrize("delay_probability", [0.0, 1.0])
