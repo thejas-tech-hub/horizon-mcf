@@ -32,3 +32,29 @@ All decisions below are frozen for the Perceptron Hackathon 2026 build unless ex
 - **Status:** FROZEN
 - **Decision:** Stage 2 solves a **static-step transportation Min-Cost Flow** problem at each step $t$ (routing currently idle vehicles `obs.idle_vehicles` to meet Stage 1 targets while accounting for in-transit arrivals via `obs.arriving_within(...)`), rather than a multi-step time-expanded MPC network.
 - **Rationale:** Keeps the OR-Tools solve deterministic, sub-millisecond to low-millisecond at hackathon scale, easy to debug, and cleanly decoupled from Stage 1's adaptive trusted-horizon planning.
+
+---
+
+## D5 — Stationary-Normalized Target Equation, ETA-Weighted Arrivals & Fairness Floor Wording (2026-12-05)
+- **Status:** FROZEN
+- **Decision:** Stage 1 continuous vehicle targets refine the Round 1 abstract target equation in two principled ways:
+  1. **Stationary-normalized discounting:** Multi-lead horizon demand is normalized by the discount-weight sum $\sum_{h=1}^{H_{\max}} \gamma^{h-1}$ rather than $H_{\max}$, so stationary demand $\mu$ with zero queue, zero ACI buffer, and zero incoming arrivals maps to exactly $\mu / c$ vehicles instead of systematically under-allocating when $\gamma < 1$.
+  2. **ETA-weighted arrival credit:** In-transit vehicles arriving at step $\text{eta} \in \{1, \dots, H_{\max}\}$ receive fractional capacity credit $(H_{\max} - \text{eta} + 1) / H_{\max}$ reflecting the fraction of the $H_{\max}$-step horizon they are actually available to serve, rather than treating an $\text{eta} = H_{\max}$ arrival as equivalent to an $\text{eta} = 1$ arrival.
+  3. **Fairness floor wording (reaffirming D2):** The Stage 2 share blend $\text{share} = 0.2 \cdot p + 0.8 \cdot q$ with Hamilton largest-remainder rounding is strictly a **continuous pre-rounding 20% fairness floor**, not a post-rounding integer guarantee.
+- **Rationale:** Eliminates steady-state downward bias and arrival-timing distortion while keeping the Stage 1–Stage 2 interface identical across `HorizonStage1Planner`, ablations, and `ClairvoyantOraclePlanner`.
+
+---
+
+## D6 — Earned Cold-Start Trust & `warmup_steps + H_max` Diagnostic Masking (2026-12-05)
+- **Status:** FROZEN
+- **Decision:**
+  1. **Earned cold-start trust:** Each zone's trust gate starts with all leads untrusted (`H_i = 0`, reactive persistence) during warm-up and grants trust lead-by-lead (`H_i = 0 -> 1 -> ... -> H_max`) only after each lead's rolling calibration window reaches `warmup_steps = 20` matured residuals, without freezing the calibration window during warm-up.
+  2. **Diagnostic mask:** Pre-shock false-alarm diagnostics in `run_episode` mask the first `warmup_steps + H_max` steps (`20 + 5 = 25` for `HorizonStage1Planner`), because lead $h = H_{\max}$ cannot even mature its first forecast until step $H_{\max}$ and therefore finishes its 20-sample calibration window at step `warmup_steps + H_max - 1`.
+- **Rationale:** Prevents uncalibrated cold-start forecasts from triggering premature relocations while ensuring lead-5 warm-up steps (`20..24`) are never miscounted as false alarms.
+
+---
+
+## D7 — Finals NO-GO on Stage 3 Residual PPO & NYC Taxi Replay (2026-12-05)
+- **Status:** FROZEN
+- **Decision:** Formally issue a **NO-GO** for Finals on both **Stage 3 Residual PPO** (stretch) and **NYC Taxi replay** (optional). All remaining effort before Finals is focused on Stage 1–2 held-out evaluation (`TEST_SEEDS = 1000..1029`), ablations, statistical reporting, and offline demo reliability.
+- **Rationale:** Protects core Stage 1–2 scientific rigor, prevents unvalidated RL or noisy external data-cleaning artifacts from compromising reproducibility, and guarantees a fast, deterministic offline demo.

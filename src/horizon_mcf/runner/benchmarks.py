@@ -299,12 +299,20 @@ def _paired_stats_on_slice(
         ci95_low = float(np.nan)
         ci95_high = float(np.nan)
 
-    if np.all(diffs == 0.0):
+    nonzero_diffs = diffs[diffs != 0.0]
+    n_nonzero = int(nonzero_diffs.size)
+    if n_nonzero == 0:
         wilcoxon_pvalue = 1.0
     elif n < 2:
         wilcoxon_pvalue = float(np.nan)
     else:
-        res = stats.wilcoxon(diffs, zero_method="wilcox", alternative="two-sided")
+        has_ties = np.unique(np.abs(nonzero_diffs)).size < n_nonzero
+        if n_nonzero <= 25 and not has_ties:
+            res = stats.wilcoxon(
+                nonzero_diffs, zero_method="wilcox", alternative="two-sided", method="exact"
+            )
+        else:
+            res = stats.wilcoxon(nonzero_diffs, zero_method="wilcox", alternative="two-sided")
         wilcoxon_pvalue = float(res.pvalue)
 
     is_higher_better = (
@@ -548,6 +556,10 @@ def _render_oracle_capture_section(raw_df: pd.DataFrame) -> list[str]:
         "",
         "## Oracle Capture Ratios",
         "",
+        "*ClairvoyantOracle is an unbuffered expected-rate stochastic reference (using true "
+        "Poisson means without ACI); values greater than 1.0 occur when ACI-buffered planners "
+        "serve slightly more realized orders on finite samples.*",
+        "",
         "| " + " | ".join(cols) + " |",
         "|" + "|".join(aligns) + "|",
     ]
@@ -631,9 +643,9 @@ def _render_summary_markdown(
         f"# Benchmark Summary (`split={split}`, `n_seeds={num_seeds}`, `git={git_commit}`)",
         "",
         "All intervals are **means ± exact Student-t 95% CIs** (`t.ppf(0.975, df=n-1) * s / sqrt(n)`).",
-        "Recovery is right-censored: only recovered episodes enter the mean, with `% rec` reported explicitly.",
+        "*Right-censored: mean ± Student-t 95% CI is conditional on recovered episodes only, alongside `% rec`.*",
         "",
-        "| Scenario | Controller | Fulfilment | Recovery Steps | Jain's Index "
+        "| Scenario | Controller | Fulfilment | Recovery Steps (among recovered) | Jain's Index "
         "| False Alarm | Detection Delay | ACI Cov. | Queue Slope | p95 Latency (ms) |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
@@ -694,6 +706,8 @@ def run_benchmark_suite(
 
     raw_rows: list[dict[str, Any]] = []
     phase_rows: list[dict[str, Any]] = []
+    total_runs = len(scenarios) * len(controller_factories) * len(seed_list)
+    done_runs = 0
 
     for scenario_name, scenario_spec in scenarios.items():
         env_factory, configured_phases, shock_step, shock_zones = _resolve_scenario(
@@ -702,6 +716,11 @@ def run_benchmark_suite(
 
         for controller_name, factory in controller_factories.items():
             for seed in seed_list:
+                done_runs += 1
+                print(
+                    f"[{done_runs}/{total_runs}] {scenario_name} | {controller_name} (seed {seed})",
+                    flush=True,
+                )
                 env = env_factory()
                 controller = factory()
                 bind_env = getattr(controller, "bind_env", None)

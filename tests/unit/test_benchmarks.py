@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -104,6 +105,44 @@ class TestPairedComparison:
         )
         assert rec_comp["mean_diff"] == pytest.approx(-10.0)
         assert rec_comp["win_rate"] == pytest.approx(1.0)
+
+    def test_small_n_untied_wilcoxon_runs_without_normal_approx_warning(self) -> None:
+        # Small sample (n = 6, no ties, plus one exact zero diff) must use exact Wilcoxon
+        # without emitting SciPy's "Sample size too small for normal approximation" warning.
+        rows = []
+        base = [0.80, 0.81, 0.82, 0.79, 0.83, 0.80, 0.84]
+        deltas = [0.0, 0.04, 0.06, 0.02, 0.08, 0.05, 0.03]
+        for seed, (b, d) in enumerate(zip(base, deltas)):
+            rows.append(
+                {"scenario": "shock", "controller": "Base", "seed": seed, "overall_fulfilment": b}
+            )
+            rows.append(
+                {
+                    "scenario": "shock",
+                    "controller": "Target",
+                    "seed": seed,
+                    "overall_fulfilment": b + d,
+                }
+            )
+        raw_df = pd.DataFrame(rows)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            comp = compute_paired_comparison(
+                raw_df, "Target", "Base", "overall_fulfilment", "shock"
+            )
+        normal_approx_warnings = [
+            w for w in caught if "normal approximation" in str(w.message).lower()
+        ]
+        assert not normal_approx_warnings
+        expected_p = float(
+            stats.wilcoxon(
+                np.array([0.04, 0.06, 0.02, 0.08, 0.05, 0.03]),
+                zero_method="wilcox",
+                alternative="two-sided",
+                method="exact",
+            ).pvalue
+        )
+        assert comp["wilcoxon_pvalue"] == pytest.approx(expected_p)
 
     def test_all_zero_diffs_handled_safely(self) -> None:
         rows = []
@@ -320,11 +359,14 @@ class TestSummaryMarkdownAndOracleCapture:
         raw_df = pd.DataFrame(rows)
         md = _render_summary_markdown(raw_df, split="validation", num_seeds=2)
 
+        assert "Recovery Steps (among recovered)" in md
+        assert "conditional on recovered episodes only" in md
         assert "N/A (0% rec)" in md
         assert "(100% rec)" in md
         assert "ACI Cov." in md
         assert "0.9000" in md
         assert "## Oracle Capture Ratios" in md
+        assert "unbuffered expected-rate stochastic reference" in md
         assert "oracle_capture_vs_greedy" in md
         assert "oracle_capture_vs_propmcf" in md
         # HORIZON-MCF vs Greedy: (0.925 - 0.80) / (0.95 - 0.80) = 0.8333

@@ -216,6 +216,39 @@ class TestEndToEndSmoke:
         assert hmcf_res.summary["any_false_alarm_episode"] in (0.0, 1.0)
         assert 0.0 <= hmcf_res.summary["aci_empirical_coverage"] <= 1.0
 
+    def test_run_episode_masks_warmup_plus_h_max_in_false_alarm_diagnostics(self) -> None:
+        class _ColdStartMockPlanner:
+            """Emits H < H_max strictly on steps 0..24 (warmup_steps=20 + H_max=5), then H=5."""
+
+            H_max = 5
+            warmup_steps = 20
+
+            def __init__(self) -> None:
+                self._t = 0
+
+            def reset(self) -> None:
+                self._t = 0
+
+            def plan(self, obs) -> Stage1Output:
+                h = 0 if self._t < 20 else (self._t - 20 if self._t < 25 else 5)
+                self._t += 1
+                return _make_stage1_output([h] * obs.num_zones, h_max=self.H_max)
+
+        env = _make_env("stable", steps=60)
+        ctrl = HorizonMCFController(_ColdStartMockPlanner(), MinCostFlowDispatcher())
+        res = run_episode(env, ctrl, seed=11)
+
+        # Steps 0..24 (including lead-5 calibration steps 20..24) must be masked out.
+        assert res.summary["false_alarm_rate"] == pytest.approx(0.0)
+        assert res.summary["false_alarm_rate_max_zone"] == pytest.approx(0.0)
+        assert res.summary["any_false_alarm_episode"] == pytest.approx(0.0)
+
+        # Verify real HorizonStage1Planner on a calm episode also avoids false alarms on steps 20..24.
+        env_real = _make_env("stable", steps=60)
+        real_ctrl = HorizonMCFController(HorizonStage1Planner(), MinCostFlowDispatcher())
+        real_res = run_episode(env_real, real_ctrl, seed=11)
+        assert real_res.summary["false_alarm_rate"] == pytest.approx(0.0)
+
 
 class TestMetricHelpers:
     def test_jains_index_edge_cases(self) -> None:
