@@ -18,7 +18,7 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 from horizon_mcf.allocator.mcf import MinCostFlowDispatcher
-from horizon_mcf.contracts import BaseAllocator
+from horizon_mcf.contracts import BaseAllocator, Stage1Output
 from horizon_mcf.runner.benchmarks import (
     TEST_SEEDS,
     VALIDATION_SEEDS,
@@ -27,14 +27,18 @@ from horizon_mcf.runner.benchmarks import (
     compute_paired_comparison,
     generate_benchmark_plots,
     run_benchmark_suite,
+    select_best_fixed_h_per_phase,
 )
 from horizon_mcf.runner.loop import HorizonMCFController, StubStage1Planner, run_episode
 from horizon_mcf.simulator.demand import DemandScenario, PoissonDemandGenerator
 from horizon_mcf.simulator.env import FleetEnv
 
 
-def _discover_scenarios(steps: int) -> dict[str, Any]:
-    """Load calibrated scenarios from ``simulator/scenarios.py`` if merged, else build fallbacks."""
+def _discover_scenarios(steps: int) -> tuple[dict[str, Any], bool]:
+    """Load calibrated scenarios from ``simulator/scenarios.py`` if merged, else build fallbacks.
+
+    Returns ``(scenarios_dict, using_calibrated_scenarios)``.
+    """
     try:
         from horizon_mcf.simulator import scenarios as scen_mod
 
@@ -48,17 +52,20 @@ def _discover_scenarios(steps: int) -> dict[str, Any]:
             if callable(builder):
                 loaded = builder()
                 if isinstance(loaded, dict) and loaded:
-                    return loaded
+                    return loaded, True
                 if isinstance(loaded, (list, tuple)) and loaded:
-                    return {str(getattr(s, "name", f"scenario_{i}")): s for i, s in enumerate(loaded)}
+                    return (
+                        {str(getattr(s, "name", f"scenario_{i}")): s for i, s in enumerate(loaded)},
+                        True,
+                    )
         for attr in ("SCENARIOS", "SCENARIO_REGISTRY"):
             registry = getattr(scen_mod, attr, None)
             if isinstance(registry, dict) and registry:
-                return dict(registry)
+                return dict(registry), True
     except ImportError:
         pass
 
-    return _build_fallback_scenarios(steps=steps)
+    return _build_fallback_scenarios(steps=steps), False
 
 
 def _build_fallback_scenarios(*, steps: int = 300) -> dict[str, BenchmarkScenario]:
@@ -148,22 +155,24 @@ def _build_fallback_scenarios(*, steps: int = 300) -> dict[str, BenchmarkScenari
     }
 
 
-def _discover_controllers() -> dict[str, Callable[[], BaseAllocator]]:
+def _discover_controllers(
+    *, include_oracle: bool = True
+) -> dict[str, Callable[[], BaseAllocator]]:
     """Auto-detect all merged baselines, Stage 1 planners, ablations, and oracle."""
     controllers: dict[str, Callable[[], BaseAllocator]] = {}
 
     # 1. Rule-based baselines (simulator/baselines.py)
     try:
-        from horizon_mcf.simulator.baselines import ProportionalGreedyAllocator
+        from horizon_mcf.simulator import baselines as baselines_mod
 
-        controllers["ProportionalGreedy"] = ProportionalGreedyAllocator
-    except ImportError:
-        pass
-
-    try:
-        from horizon_mcf.simulator.baselines import MaxMinFairShareAllocator
-
-        controllers["MaxMinFairShare"] = MaxMinFairShareAllocator
+        for name, attr in (
+            ("ProportionalGreedy", "ProportionalGreedyAllocator"),
+            ("ProportionalMCF", "ProportionalMCFAllocator"),
+            ("MaxMinFairShare", "MaxMinFairShareAllocator"),
+        ):
+            cls = getattr(baselines_mod, attr, None)
+            if cls is not None:
+                controllers[name] = cls
     except ImportError:
         pass
 
@@ -207,20 +216,21 @@ def _discover_controllers() -> dict[str, Callable[[], BaseAllocator]]:
             StubStage1Planner(), MinCostFlowDispatcher()
         )
 
-    # 5. Clairvoyant Oracle (once merged in simulator.scenarios / oracle / baselines)
-    for mod_path in (
-        "horizon_mcf.simulator.scenarios",
-        "horizon_mcf.simulator.oracle",
-        "horizon_mcf.simulator.baselines",
-    ):
-        try:
-            mod = __import__(mod_path, fromlist=["ClairvoyantOracle"])
-            oracle_cls = getattr(mod, "ClairvoyantOracle", None)
-            if oracle_cls is not None:
-                controllers["ClairvoyantOracle"] = oracle_cls
-                break
-        except ImportError:
-            continue
+    # 5. Clairvoyant Oracle (only compatible with calibrated ScenarioSpec environments)
+    if include_oracle:
+        for mod_path in (
+            "horizon_mcf.simulator.scenarios",
+            "horizon_mcf.simulator.oracle",
+            "horizon_mcf.simulator.baselines",
+        ):
+            try:
+                mod = __import__(mod_path, fromlist=["ClairvoyantOracle"])
+                oracle_cls = getattr(mod, "ClairvoyantOracle", None)
+                if oracle_cls is not None:
+                    controllers["ClairvoyantOracle"] = oracle_cls
+                    break
+            except ImportError:
+                continue
 
     return controllers
 
@@ -229,14 +239,14 @@ def _build_sample_shock_trace(
     scenarios: dict[str, Any],
     controllers: dict[str, Callable[[], BaseAllocator]],
     seed: int,
-) -> pd.DataFrame | None:
-    """Run one illustrative shock rollout for the dual-panel shock-response plot."""
+) -> tuple[pd.DataFrame | None, tuple[Stage1Output, ...], int, int | None]:
+    """Run one illustrative shock rollout for dual-panel and per-lead gate plots."""
     shock_key = next(
         (name for name in scenarios if "shock" in name.lower()),
         None,
     )
     if shock_key is None:
-        return None
+        return None, (), 0, None
 
     target_ctrl_name = (
         "HORIZON-MCF"
@@ -250,10 +260,11 @@ def _build_sample_shock_trace(
         else getattr(spec, "env_factory", getattr(spec, "build_env", None))
     )
     if not callable(env_factory):
-        return None
+        return None, (), 0, None
 
     shock_step = getattr(spec, "shock_step", None)
     shock_zones = getattr(spec, "shock_zones", None)
+    z0 = int(shock_zones[0]) if shock_zones else 0
     env = env_factory()
     ctrl = controllers[target_ctrl_name]()
     bind_env = getattr(ctrl, "bind_env", None)
@@ -269,13 +280,12 @@ def _build_sample_shock_trace(
     )
     trace_df = result.steps_df.copy()
     if result.stage1_history and shock_zones:
-        z0 = int(shock_zones[0])
         trace_df["trusted_horizon"] = [
             float(out.trusted_horizons[z0]) for out in result.stage1_history
         ]
     if shock_step is not None:
         trace_df.attrs["shock_step"] = shock_step
-    return trace_df
+    return trace_df, result.stage1_history, z0, shock_step
 
 
 def _print_test_split_warning() -> None:
@@ -316,6 +326,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional subset of controller names to run.",
     )
     parser.add_argument(
+        "--val-phase-csv",
+        type=Path,
+        default=None,
+        help="Optional validation phase_metrics.csv used to pre-select best Fixed-H per phase.",
+    )
+    parser.add_argument(
         "--steps",
         type=int,
         default=300,
@@ -349,7 +365,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         seeds = all_seeds
 
-    all_scenarios = _discover_scenarios(steps=args.steps)
+    all_scenarios, using_calibrated = _discover_scenarios(steps=args.steps)
     if args.scenarios:
         unknown = [s for s in args.scenarios if s not in all_scenarios]
         if unknown:
@@ -360,7 +376,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         scenarios = all_scenarios
 
-    all_controllers = _discover_controllers()
+    all_controllers = _discover_controllers(include_oracle=using_calibrated)
     if args.controllers:
         unknown_ctrl = [c for c in args.controllers if c not in all_controllers]
         if unknown_ctrl:
@@ -371,6 +387,12 @@ def main(argv: list[str] | None = None) -> int:
         controllers = {name: all_controllers[name] for name in args.controllers}
     else:
         controllers = all_controllers
+
+    best_fixed_by_phase: dict[tuple[str, str], str] | None = None
+    if args.val_phase_csv is not None:
+        val_phase_df = pd.read_csv(args.val_phase_csv)
+        best_fixed_by_phase = select_best_fixed_h_per_phase(val_phase_df)
+
     output_dir = (
         args.output
         if args.output is not None
@@ -388,12 +410,12 @@ def main(argv: list[str] | None = None) -> int:
         seeds,
         output_dir,
         split=args.split,
+        best_fixed_by_phase=best_fixed_by_phase,
     )
 
     summary_text = (output_dir / "summary_table.md").read_text(encoding="utf-8")
     print(summary_text)
 
-    # Print paired comparison against ProportionalGreedy when >= 2 seeds and target present.
     target_name = (
         "HORIZON-MCF"
         if "HORIZON-MCF" in controllers
@@ -417,9 +439,17 @@ def main(argv: list[str] | None = None) -> int:
         print()
 
     if not args.no_plots:
-        trace_df = _build_sample_shock_trace(scenarios, controllers, seed=seeds[0])
+        trace_df, stage1_hist, trace_z0, trace_shock = _build_sample_shock_trace(
+            scenarios, controllers, seed=seeds[0]
+        )
         plot_paths = generate_benchmark_plots(
-            raw_df, phase_df, trace_df, output_dir / "plots"
+            raw_df,
+            phase_df,
+            trace_df,
+            output_dir / "plots",
+            sample_stage1_history=stage1_hist or None,
+            trace_zone_id=trace_z0,
+            trace_shock_step=trace_shock,
         )
         print("Generated plots:")
         for p in plot_paths:

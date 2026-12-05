@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 import subprocess
@@ -181,24 +182,28 @@ def compute_recovery_steps(
     shock_step: int | None,
     window: int = 20,
     tol: float = 0.02,
-) -> float:
-    """Compute steps after ``shock_step`` to recover within ``tol`` of pre-shock mean.
+) -> tuple[float, bool]:
+    """Compute right-censored recovery time after ``shock_step``.
 
     Pre-shock baseline is the mean of ``step_fulfilment[max(0, shock_step - window):shock_step]``.
-    Recovery occurs at the first step ``t >= shock_step`` such that ``step_fulfilment``
-    stays ``>= baseline - tol`` for at least 3 consecutive steps (``t, t+1, t+2``),
-    returning ``float(t - shock_step)``.
+    The recovery threshold is strictly ``baseline - tol`` (by default, 2 percentage
+    points below the pre-shock baseline). Recovery is declared at the first step
+    ``t >= shock_step`` such that ``step_fulfilment`` stays ``>= baseline - tol``
+    for at least 3 consecutive steps (``t, t+1, t+2``), returning
+    ``(float(t - shock_step), True)``.
 
-    Returns ``np.nan`` if ``shock_step is None`` (or lacks valid pre-/post-shock data),
-    and ``float(len(step_fulfilment) - shock_step)`` if the episode never recovers.
+    When ``shock_step is None`` (or lacks valid pre-/post-shock data), or when the
+    episode is right-censored (never recovers before the episode ends), returns
+    ``(np.nan, False)`` so censored runs are never misrepresented as exact recovery
+    times.
     """
     if shock_step is None:
-        return float(np.nan)
+        return float(np.nan), False
 
     vals = np.asarray(step_fulfilment, dtype=np.float64).ravel()
     total_steps = vals.size
     if shock_step <= 0 or shock_step >= total_steps:
-        return float(np.nan)
+        return float(np.nan), False
     if window < 1:
         raise ValueError(f"window must be >= 1, got {window!r}")
     if not np.isfinite(tol) or tol < 0.0:
@@ -215,11 +220,11 @@ def compute_recovery_steps(
             streak += 1
             if streak >= required_consecutive:
                 recovery_start = idx - required_consecutive + 1
-                return float(recovery_start - shock_step)
+                return float(recovery_start - shock_step), True
         else:
             streak = 0
 
-    return float(total_steps - shock_step)
+    return float(np.nan), False
 
 
 def compute_queue_drift_slope(total_queues: np.ndarray) -> float:
@@ -235,60 +240,171 @@ def compute_queue_drift_slope(total_queues: np.ndarray) -> float:
     return float(np.dot(t_centered, y - y.mean()) / denom)
 
 
-def compute_gate_diagnostics(
-    snapshots_history: list[Stage1Output],
-    shock_step: int | None,
-    shock_zones: list[int] | None,
-) -> dict[str, float]:
-    """Compute Stage 1 trust-gate false-alarm rate and shock detection delay.
+def _empty_gate_diagnostics() -> dict[str, float]:
+    return {
+        "false_alarm_rate": float(np.nan),
+        "false_alarm_rate_max_zone": float(np.nan),
+        "any_false_alarm_episode": float(np.nan),
+        "detection_delay": float(np.nan),
+        "detection_delay_first_zone": float(np.nan),
+        "shocked_zones_detected_frac": float(np.nan),
+    }
 
-    - ``false_alarm_rate``: fraction of pre-shock zone-steps (or all zone-steps if
-      ``shock_step is None``) where ``trusted_horizon < H_max``.
-    - ``detection_delay``: steps from ``shock_step`` until at least one zone in
-      ``shock_zones`` drops ``trusted_horizon < H_max``, or ``np.nan`` when no shock
-      is configured or no shocked zone ever triggers.
+
+def compute_gate_diagnostics(
+    snapshots_history: Sequence[Stage1Output],
+    shock_step: int | None,
+    shock_zones: Sequence[int] | None,
+    warmup_steps: int = 0,
+) -> dict[str, float]:
+    """Compute system-wide and per-zone Stage 1 trust-gate diagnostics.
+
+    Pre-shock false-alarm statistics are evaluated strictly after ``warmup_steps``
+    (on ``[warmup_steps, shock_step)``, or ``[warmup_steps, T)`` if ``shock_step is None``)
+    so cold-start calibration steps are never miscounted as false alarms.
+
+    Returns a dictionary containing:
+    - ``false_alarm_rate``: overall pre-shock post-warmup fraction of zone-steps
+      where ``trusted_horizon < H_max``.
+    - ``false_alarm_rate_max_zone``: worst single-zone pre-shock post-warmup rate.
+    - ``any_false_alarm_episode``: ``1.0`` if any zone alarmed pre-shock post-warmup,
+      else ``0.0`` (``np.nan`` if no pre-shock post-warmup steps exist).
+    - ``detection_delay``: mean delay (in steps from ``shock_step``) across detected
+      shocked zones (``np.nan`` if no shock or none detected).
+    - ``detection_delay_first_zone``: minimum delay across shocked zones.
+    - ``shocked_zones_detected_frac``: fraction of ``shock_zones`` that dropped
+      ``trusted_horizon < H_max`` on or after ``shock_step``.
     """
+    if warmup_steps < 0:
+        raise ValueError(f"warmup_steps must be >= 0, got {warmup_steps!r}")
     if not snapshots_history:
-        return {"false_alarm_rate": float(np.nan), "detection_delay": float(np.nan)}
+        return _empty_gate_diagnostics()
 
     total_steps = len(snapshots_history)
-    pre_end = total_steps if shock_step is None else max(0, min(shock_step, total_steps))
+    pre_start = min(int(warmup_steps), total_steps)
+    pre_end = total_steps if shock_step is None else max(0, min(int(shock_step), total_steps))
 
-    pre_alarms = 0
-    pre_zone_steps = 0
-    for stage1_out in snapshots_history[:pre_end]:
-        for snap in stage1_out.zone_snapshots:
-            h_max = snap.forecasts.shape[0]
-            pre_zone_steps += 1
-            if snap.trusted_horizon < h_max:
-                pre_alarms += 1
+    if pre_end > pre_start:
+        zone_alarms: dict[int, int] = {}
+        zone_steps: dict[int, int] = {}
+        for stage1_out in snapshots_history[pre_start:pre_end]:
+            for snap in stage1_out.zone_snapshots:
+                z = snap.zone_id
+                h_max = snap.forecasts.shape[0]
+                zone_steps[z] = zone_steps.get(z, 0) + 1
+                if snap.trusted_horizon < h_max:
+                    zone_alarms[z] = zone_alarms.get(z, 0) + 1
+                else:
+                    zone_alarms.setdefault(z, 0)
 
-    false_alarm_rate = (
-        float(pre_alarms / pre_zone_steps) if pre_zone_steps > 0 else float(np.nan)
-    )
+        total_zone_steps = sum(zone_steps.values())
+        total_alarms = sum(zone_alarms.values())
+        if total_zone_steps > 0:
+            false_alarm_rate = float(total_alarms / total_zone_steps)
+            per_zone_rates = [
+                zone_alarms[z] / zone_steps[z]
+                for z in zone_steps
+                if zone_steps[z] > 0
+            ]
+            false_alarm_rate_max_zone = float(max(per_zone_rates))
+            any_false_alarm_episode = 1.0 if total_alarms > 0 else 0.0
+        else:
+            false_alarm_rate = float(np.nan)
+            false_alarm_rate_max_zone = float(np.nan)
+            any_false_alarm_episode = float(np.nan)
+    else:
+        false_alarm_rate = float(np.nan)
+        false_alarm_rate_max_zone = float(np.nan)
+        any_false_alarm_episode = float(np.nan)
 
     detection_delay = float(np.nan)
-    if (
-        shock_step is not None
-        and shock_zones
-        and 0 <= shock_step < total_steps
-    ):
-        target_zones = set(shock_zones)
+    detection_delay_first_zone = float(np.nan)
+    shocked_zones_detected_frac = float(np.nan)
+
+    if shock_step is not None and shock_zones and 0 <= shock_step < total_steps:
+        unique_targets = list(dict.fromkeys(int(z) for z in shock_zones))
+        target_set = set(unique_targets)
+        first_detection: dict[int, float] = {}
+
         for step_idx in range(shock_step, total_steps):
             stage1_out = snapshots_history[step_idx]
-            triggered = any(
-                snap.trusted_horizon < snap.forecasts.shape[0]
-                for snap in stage1_out.zone_snapshots
-                if snap.zone_id in target_zones
-            )
-            if triggered:
-                detection_delay = float(step_idx - shock_step)
+            for snap in stage1_out.zone_snapshots:
+                if snap.zone_id in target_set and snap.zone_id not in first_detection:
+                    if snap.trusted_horizon < snap.forecasts.shape[0]:
+                        first_detection[snap.zone_id] = float(step_idx - shock_step)
+            if len(first_detection) == len(unique_targets):
                 break
+
+        shocked_zones_detected_frac = float(len(first_detection) / len(unique_targets))
+        if first_detection:
+            delays = list(first_detection.values())
+            detection_delay = float(np.mean(delays))
+            detection_delay_first_zone = float(min(delays))
 
     return {
         "false_alarm_rate": false_alarm_rate,
+        "false_alarm_rate_max_zone": false_alarm_rate_max_zone,
+        "any_false_alarm_episode": any_false_alarm_episode,
         "detection_delay": detection_delay,
+        "detection_delay_first_zone": detection_delay_first_zone,
+        "shocked_zones_detected_frac": shocked_zones_detected_frac,
     }
+
+
+def _extract_stage1_planner(controller: BaseAllocator) -> object | None:
+    """Return the underlying Stage 1 planner if wrapped by a two-stage controller."""
+    stage1 = getattr(controller, "stage1", None)
+    if stage1 is not None:
+        return stage1
+    inner = getattr(controller, "_controller", None)
+    if inner is not None:
+        return getattr(inner, "stage1", None)
+    return None
+
+
+def _detect_stage1_warmup_steps(stage1: object | None) -> int:
+    """Infer Stage 1 gate warmup steps from planner attributes when available."""
+    if stage1 is None:
+        return 0
+    direct = getattr(stage1, "warmup_steps", None)
+    if isinstance(direct, (int, np.integer)) and not isinstance(direct, bool) and direct >= 0:
+        return int(direct)
+    gate = getattr(stage1, "_gate", None)
+    zones = getattr(gate, "zones", None) if gate is not None else None
+    if zones:
+        zone_warmup = getattr(zones[0], "warmup_steps", None)
+        if (
+            isinstance(zone_warmup, (int, np.integer))
+            and not isinstance(zone_warmup, bool)
+            and zone_warmup >= 0
+        ):
+            return int(zone_warmup)
+    return 0
+
+
+def _extract_aci_empirical_coverage(stage1: object | None) -> float:
+    """Extract mean ACI empirical coverage from ``stage1`` when available, else NaN."""
+    if stage1 is None:
+        return float(np.nan)
+    for attr in ("aci_empirical_coverage", "empirical_coverage"):
+        val = getattr(stage1, attr, None)
+        if callable(val):
+            val = val()
+        if val is not None:
+            fval = float(val)
+            return fval if np.isfinite(fval) else float(np.nan)
+
+    buffers = getattr(stage1, "aci_buffers", None)
+    if buffers:
+        coverages = [
+            float(buf.empirical_coverage)
+            for buf in buffers
+            if hasattr(buf, "empirical_coverage")
+        ]
+        finite = [c for c in coverages if np.isfinite(c)]
+        if finite:
+            return float(np.mean(finite))
+    return float(np.nan)
 
 
 @lru_cache(maxsize=1)
@@ -382,16 +498,38 @@ def run_episode(
     queue_series = steps_df["total_queue"].to_numpy(dtype=np.float64)
     latency_series = steps_df["decision_latency_ms"].to_numpy(dtype=np.float64)
 
-    gate_diag = compute_gate_diagnostics(
-        stage1_history, shock_step=shock_step, shock_zones=shock_zones
+    recovery_steps, rec_flag = compute_recovery_steps(fulfilment_series, shock_step=shock_step)
+    recovered: bool | float = rec_flag if shock_step is not None else float(np.nan)
+
+    stage1 = _extract_stage1_planner(controller)
+    is_forced_horizon = (
+        stage1 is not None and getattr(stage1, "forced_horizon", None) is not None
     )
+    if is_forced_horizon:
+        gate_diag = _empty_gate_diagnostics()
+    else:
+        warmup_steps = _detect_stage1_warmup_steps(stage1)
+        gate_diag = compute_gate_diagnostics(
+            stage1_history,
+            shock_step=shock_step,
+            shock_zones=shock_zones,
+            warmup_steps=warmup_steps,
+        )
+
+    aci_coverage = _extract_aci_empirical_coverage(stage1)
 
     summary: dict[str, Any] = {
         "overall_fulfilment": float(overall_fulfilment),
-        "recovery_steps": compute_recovery_steps(fulfilment_series, shock_step=shock_step),
+        "recovered": recovered,
+        "recovery_steps": recovery_steps,
         "jains_index": float(steps_df["jains_index"].mean()) if len(steps_df) else 1.0,
         "false_alarm_rate": gate_diag["false_alarm_rate"],
+        "false_alarm_rate_max_zone": gate_diag["false_alarm_rate_max_zone"],
+        "any_false_alarm_episode": gate_diag["any_false_alarm_episode"],
         "detection_delay": gate_diag["detection_delay"],
+        "detection_delay_first_zone": gate_diag["detection_delay_first_zone"],
+        "shocked_zones_detected_frac": gate_diag["shocked_zones_detected_frac"],
+        "aci_empirical_coverage": aci_coverage,
         "queue_drift_slope": compute_queue_drift_slope(queue_series),
         "p50_latency_ms": (
             float(np.percentile(latency_series, 50)) if latency_series.size else 0.0

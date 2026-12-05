@@ -11,16 +11,22 @@ import pytest
 from scipy import stats
 
 from horizon_mcf.allocator.mcf import MinCostFlowDispatcher
+from horizon_mcf.contracts import Stage1Output, ZoneGateSnapshot
+from horizon_mcf.forecasting.targets import HorizonStage1Planner
 from horizon_mcf.runner.benchmarks import (
     TEST_SEEDS,
     VALIDATION_SEEDS,
     BenchmarkScenario,
     PhaseWindow,
+    _render_summary_markdown,
     compute_oracle_capture_ratio,
     compute_paired_comparison,
     compute_phase_metrics,
+    evaluate_central_claim,
     generate_benchmark_plots,
+    plot_per_lead_gate_trace,
     run_benchmark_suite,
+    select_best_fixed_h_per_phase,
 )
 from horizon_mcf.runner.loop import HorizonMCFController, StubStage1Planner
 from horizon_mcf.simulator.baselines import ProportionalGreedyAllocator
@@ -64,7 +70,6 @@ class TestPairedComparison:
                     "recovery_steps": 20.0,
                 }
             )
-        # Deliberately shuffle rows so alignment by seed is genuinely tested.
         raw_df = pd.DataFrame(rows).iloc[::-1].reset_index(drop=True)
 
         comp = compute_paired_comparison(
@@ -86,12 +91,10 @@ class TestPairedComparison:
         assert comp["median_diff"] == pytest.approx(expected_median)
         assert comp["ci95_low"] == pytest.approx(expected_mean - expected_half)
         assert comp["ci95_high"] == pytest.approx(expected_mean + expected_half)
-        # Verify exact Student-t CI is strictly wider than normal 1.96 approximation for n=6.
         assert expected_half > 1.96 * expected_se
         assert comp["wilcoxon_pvalue"] == pytest.approx(expected_p)
         assert comp["win_rate"] == pytest.approx(1.0)
 
-        # Lower-is-better metric: Target (20) < Base (30) should give win_rate == 1.0.
         rec_comp = compute_paired_comparison(
             raw_df,
             target_controller="Target",
@@ -156,73 +159,185 @@ class TestOracleCaptureRatio:
 
 
 class TestPhaseMetrics:
-    def test_exact_half_open_step_slicing_and_flow_fulfilment(self) -> None:
+    def test_bounded_backlog_aware_phase_fulfilment_never_exceeds_one(self) -> None:
+        # 35-step synthetic trajectory with physically exact queue conservation:
+        #   Phase "shock"    [0, 10):  arrived=20/step (200), served=12/step (120) -> Q_end=80.0
+        #                              Q_start=0 -> F_phase = 120 / (0 + 200) = 0.60
+        #   Phase "recovery" [10, 20): arrived=10/step (100), served=15/step (150, draining 50 backlog!)
+        #                              Naive served/arrived = 150/100 = 1.50 (>100%!),
+        #                              Bounded backlog-aware F_phase = 150 / (80 + 100) = 150/180 = 5/6 <= 1.0!
+        #                              Q_end = 80 + 100 - 150 = 30.0
+        #   Phase "drain"    [20, 30): arrived=0/step (0), served=3/step (30) -> Q_end=0.0
+        #                              Q_start=30 -> F_phase = 30 / (30 + 0) = 1.0
+        #   Phase "quiet"    [30, 35): arrived=0, served=0, Q_start=0 -> denom=0 -> F_phase=1.0
         steps = np.arange(35)
-        # Phase [0, 10): arrived=10/step (sum 100), served=9/step (sum 90) -> flow=0.90
-        # Phase [10, 20): arrived=20/step (sum 200), served=12/step (sum 120) -> flow=0.60
-        #   (deliberately set fulfilment_rate=0.30 to verify flow ratio, not backlog ratio, is used)
-        # Phase [20, 30): arrived=10/step (sum 100), served=8/step (sum 80) -> flow=0.80
-        # Phase [30, 35): arrived=0/step (sum 0), served=0/step -> flow=1.0
-        arrived = np.where(steps < 10, 10.0, np.where(steps < 20, 20.0, np.where(steps < 30, 10.0, 0.0)))
-        served = np.where(steps < 10, 9.0, np.where(steps < 20, 12.0, np.where(steps < 30, 8.0, 0.0)))
-        step_ratio = np.where(steps < 10, 0.9, np.where(steps < 20, 0.3, np.where(steps < 30, 0.7, 1.0)))
+        arrived = np.where(steps < 10, 20.0, np.where(steps < 20, 10.0, 0.0))
+        served = np.where(steps < 10, 12.0, np.where(steps < 20, 15.0, np.where(steps < 30, 3.0, 0.0)))
+        queues = np.cumsum(arrived - served)
+        assert queues[9] == pytest.approx(80.0)
+        assert queues[19] == pytest.approx(30.0)
+        assert queues[29] == pytest.approx(0.0)
 
+        step_ratio = np.where(steps < 10, 0.3, np.where(steps < 20, 0.5, 1.0))
         step_df = pd.DataFrame(
             {
                 "step": steps,
                 "requests_arrived": arrived,
                 "requests_served": served,
                 "fulfilment_rate": step_ratio,
-                "jains_index": np.where(steps < 10, 0.95, np.where(steps < 20, 0.75, 0.85)),
-                "total_queue": np.where(steps < 10, 1.0, np.where(steps < 20, 12.0, 4.0)),
-                "mean_trusted_horizon": np.where(steps < 10, 5.0, np.where(steps < 20, 1.0, 3.0)),
+                "jains_index": np.full(35, 0.9),
+                "total_queue": queues,
+                "mean_trusted_horizon": np.full(35, 4.0),
             }
         )
         phases = (
-            PhaseWindow("pre", 0, 10),
-            PhaseWindow("shock", 10, 20),
-            PhaseWindow("recovery", 20, 30),
+            PhaseWindow("shock", 0, 10),
+            PhaseWindow("recovery", 10, 20),
+            PhaseWindow("drain", 20, 30),
             PhaseWindow("quiet", 30, 35),
             PhaseWindow("out_of_range", 35, 45),
         )
         metrics = compute_phase_metrics(step_df, phases)
 
-        assert metrics["pre"] == pytest.approx(
-            {
-                "fulfilment": 0.9,
-                "jains_index": 0.95,
-                "mean_queue": 1.0,
-                "mean_trusted_horizon": 5.0,
-                "mean_step_service_ratio": 0.9,
-            }
-        )
-        assert metrics["shock"] == pytest.approx(
-            {
-                "fulfilment": 0.6,
-                "jains_index": 0.75,
-                "mean_queue": 12.0,
-                "mean_trusted_horizon": 1.0,
-                "mean_step_service_ratio": 0.3,
-            }
-        )
-        assert metrics["recovery"] == pytest.approx(
-            {
-                "fulfilment": 0.8,
-                "jains_index": 0.85,
-                "mean_queue": 4.0,
-                "mean_trusted_horizon": 3.0,
-                "mean_step_service_ratio": 0.7,
-            }
-        )
+        assert metrics["shock"]["fulfilment"] == pytest.approx(120.0 / 200.0)
+        assert metrics["shock"]["mean_step_service_ratio"] == pytest.approx(0.3)
+
+        assert metrics["recovery"]["fulfilment"] == pytest.approx(150.0 / 180.0)
+        assert 0.0 <= metrics["recovery"]["fulfilment"] <= 1.0
+        assert metrics["recovery"]["mean_step_service_ratio"] == pytest.approx(0.5)
+
+        assert metrics["drain"]["fulfilment"] == pytest.approx(1.0)
         assert metrics["quiet"]["fulfilment"] == pytest.approx(1.0)
         assert all(math.isnan(v) for v in metrics["out_of_range"].values())
 
 
+class TestCentralClaimEvaluation:
+    def test_select_best_fixed_h_and_evaluate_non_inferiority_verdicts(self) -> None:
+        # Build synthetic validation phase table for selecting best Fixed-H per phase.
+        val_rows = []
+        for seed in range(6):
+            # Phase A ("calm"): Fixed-H5 wins among Fixed-H (0.92 vs Fixed-H0 0.85)
+            # Phase B ("shock"): Fixed-H0 wins among Fixed-H (0.88 vs Fixed-H5 0.78)
+            # Phase C ("drift"): Fixed-H3 wins among Fixed-H (0.90 vs Fixed-H0 0.80)
+            for phase, scores in (
+                ("calm", {"Fixed-H0": 0.85, "Fixed-H3": 0.89, "Fixed-H5": 0.92, "HORIZON-MCF": 0.99}),
+                ("shock", {"Fixed-H0": 0.88, "Fixed-H3": 0.82, "Fixed-H5": 0.78, "ProportionalGreedy": 0.99}),
+                ("drift", {"Fixed-H0": 0.80, "Fixed-H3": 0.90, "Fixed-H5": 0.84, "ClairvoyantOracle": 1.00}),
+            ):
+                for ctrl, val in scores.items():
+                    val_rows.append(
+                        {
+                            "scenario": "shock_in_drift",
+                            "phase": phase,
+                            "controller": ctrl,
+                            "seed": seed,
+                            "fulfilment": val,
+                        }
+                    )
+        val_df = pd.DataFrame(val_rows)
+        best_fixed = select_best_fixed_h_per_phase(val_df)
+        assert best_fixed == {
+            ("shock_in_drift", "calm"): "Fixed-H5",
+            ("shock_in_drift", "shock"): "Fixed-H0",
+            ("shock_in_drift", "drift"): "Fixed-H3",
+        }
+
+        # Held-out test phase table covering all three verdict outcomes:
+        #   calm:  HORIZON-MCF beats Fixed-H5 by +0.030 ± tiny -> non_inferior=True, beats=True
+        #   shock: HORIZON-MCF trails Fixed-H0 by -0.005 ± tiny -> non_inferior=True (within 2pp), beats=False
+        #   drift: HORIZON-MCF trails Fixed-H3 by -0.050 ± tiny -> non_inferior=False, beats=False
+        jitter = np.array([-0.002, -0.001, 0.0, 0.0, 0.001, 0.002])
+        test_rows = []
+        for idx, seed in enumerate(range(1000, 1006)):
+            for phase, fixed_ctrl, base_val, delta in (
+                ("calm", "Fixed-H5", 0.90, +0.030),
+                ("shock", "Fixed-H0", 0.86, -0.005),
+                ("drift", "Fixed-H3", 0.90, -0.050),
+            ):
+                test_rows.append(
+                    {
+                        "scenario": "shock_in_drift",
+                        "phase": phase,
+                        "controller": fixed_ctrl,
+                        "seed": seed,
+                        "fulfilment": base_val,
+                    }
+                )
+                test_rows.append(
+                    {
+                        "scenario": "shock_in_drift",
+                        "phase": phase,
+                        "controller": "HORIZON-MCF",
+                        "seed": seed,
+                        "fulfilment": base_val + delta + jitter[idx],
+                    }
+                )
+        test_df = pd.DataFrame(test_rows)
+        report = evaluate_central_claim(
+            test_df, best_fixed, target_controller="HORIZON-MCF", margin=0.02
+        ).set_index("phase")
+
+        assert report.loc["calm", "best_fixed_h"] == "Fixed-H5"
+        assert bool(report.loc["calm", "non_inferior_2pp"]) is True
+        assert bool(report.loc["calm", "beats_best_fixed"]) is True
+
+        assert report.loc["shock", "best_fixed_h"] == "Fixed-H0"
+        assert bool(report.loc["shock", "non_inferior_2pp"]) is True
+        assert bool(report.loc["shock", "beats_best_fixed"]) is False
+
+        assert report.loc["drift", "best_fixed_h"] == "Fixed-H3"
+        assert bool(report.loc["drift", "non_inferior_2pp"]) is False
+        assert bool(report.loc["drift", "beats_best_fixed"]) is False
+
+
+class TestSummaryMarkdownAndOracleCapture:
+    def test_censored_recovery_aci_and_oracle_capture_markdown(self) -> None:
+        rows = []
+        for seed in (0, 1):
+            for ctrl, fulf, rec, rec_steps, aci in (
+                ("ProportionalGreedy", 0.80, False, float("nan"), float("nan")),
+                ("ProportionalMCF", 0.85, True, 20.0 + seed, float("nan")),
+                ("HORIZON-MCF", 0.925, True, 12.0 + seed, 0.90),
+                ("ClairvoyantOracle", 0.95, True, 8.0 + seed, float("nan")),
+            ):
+                rows.append(
+                    {
+                        "scenario": "shock",
+                        "controller": ctrl,
+                        "seed": seed,
+                        "overall_fulfilment": fulf,
+                        "recovered": rec,
+                        "recovery_steps": rec_steps,
+                        "jains_index": 0.95,
+                        "false_alarm_rate": 0.0,
+                        "detection_delay": 1.0,
+                        "aci_empirical_coverage": aci,
+                        "queue_drift_slope": 0.1,
+                        "p95_latency_ms": 2.0,
+                        "git_commit": "abc1234",
+                    }
+                )
+        raw_df = pd.DataFrame(rows)
+        md = _render_summary_markdown(raw_df, split="validation", num_seeds=2)
+
+        assert "N/A (0% rec)" in md
+        assert "(100% rec)" in md
+        assert "ACI Cov." in md
+        assert "0.9000" in md
+        assert "## Oracle Capture Ratios" in md
+        assert "oracle_capture_vs_greedy" in md
+        assert "oracle_capture_vs_propmcf" in md
+        # HORIZON-MCF vs Greedy: (0.925 - 0.80) / (0.95 - 0.80) = 0.8333
+        assert "0.8333" in md
+        # HORIZON-MCF vs PropMCF: (0.925 - 0.85) / (0.95 - 0.85) = 0.7500
+        assert "0.7500" in md
+
+
 class TestBenchmarkSuiteAndPlotsSmoke:
-    def test_end_to_end_suite_and_plot_generation(self, tmp_path: Path) -> None:
+    def test_end_to_end_suite_central_claim_and_four_plots(self, tmp_path: Path) -> None:
         def _env_factory(scenario: DemandScenario):
             def _make() -> FleetEnv:
-                base_rates = np.full(8, 0.85 * 50.0 / 8.0)
+                base_rates = np.full(8, 0.60 * 50.0 / 8.0)
                 gen = PoissonDemandGenerator(
                     base_rates,
                     scenario=scenario,
@@ -256,6 +371,15 @@ class TestBenchmarkSuiteAndPlotsSmoke:
         }
         controllers = {
             "ProportionalGreedy": ProportionalGreedyAllocator,
+            "Fixed-H0": lambda: HorizonMCFController(
+                HorizonStage1Planner(forced_horizon=0), MinCostFlowDispatcher()
+            ),
+            "Fixed-H5": lambda: HorizonMCFController(
+                HorizonStage1Planner(forced_horizon=5), MinCostFlowDispatcher()
+            ),
+            "HORIZON-MCF": lambda: HorizonMCFController(
+                HorizonStage1Planner(), MinCostFlowDispatcher()
+            ),
             "StubStage1": lambda: HorizonMCFController(
                 StubStage1Planner(), MinCostFlowDispatcher()
             ),
@@ -266,22 +390,40 @@ class TestBenchmarkSuiteAndPlotsSmoke:
             scenarios, controllers, seeds=[0, 1], output_dir=out_dir
         )
 
-        # 2 scenarios * 2 controllers * 2 seeds = 8 episodes; 2 phases each = 16 phase rows
-        assert len(raw_df) == 8
-        assert len(phase_df) == 16
+        # 2 scenarios * 5 controllers * 2 seeds = 20 episodes; 2 phases each = 40 phase rows
+        assert len(raw_df) == 20
+        assert len(phase_df) == 40
         assert set(raw_df["split"]) == {"validation"}
-        assert {"git_commit", "overall_fulfilment", "jains_index", "p95_latency_ms"}.issubset(
-            raw_df.columns
-        )
+        assert ((phase_df["fulfilment"] >= 0.0) & (phase_df["fulfilment"] <= 1.0)).all()
+        assert {
+            "git_commit",
+            "overall_fulfilment",
+            "recovered",
+            "recovery_steps",
+            "aci_empirical_coverage",
+            "false_alarm_rate_max_zone",
+            "any_false_alarm_episode",
+            "detection_delay_first_zone",
+            "shocked_zones_detected_frac",
+        }.issubset(raw_df.columns)
+
+        # Fixed-H controllers must have NaN gate diagnostics in raw_episodes.csv
+        fixed_rows = raw_df.loc[raw_df["controller"].isin(["Fixed-H0", "Fixed-H5"])]
+        assert fixed_rows["false_alarm_rate"].isna().all()
+        assert fixed_rows["detection_delay"].isna().all()
 
         raw_csv = out_dir / "raw_episodes.csv"
         phase_csv = out_dir / "phase_metrics.csv"
+        claim_csv = out_dir / "central_claim_report.csv"
         summary_md = out_dir / "summary_table.md"
         assert raw_csv.is_file() and raw_csv.stat().st_size > 0
         assert phase_csv.is_file() and phase_csv.stat().st_size > 0
-        assert summary_md.is_file() and "StubStage1" in summary_md.read_text(encoding="utf-8")
+        assert claim_csv.is_file() and claim_csv.stat().st_size > 0
+        summary_text = summary_md.read_text(encoding="utf-8")
+        assert "Central Claim: Phase-Level Non-Inferiority" in summary_text
+        assert "ACI Cov." in summary_text
 
-        # Synthetic shock trace showing trusted horizon collapse and lag-by-lag recovery.
+        # Synthetic shock trace + Stage1Output history for all 4 diagnostic plots.
         steps = np.arange(60)
         horizons = np.full(60, 5.0)
         horizons[30:35] = 0.0
@@ -299,15 +441,56 @@ class TestBenchmarkSuiteAndPlotsSmoke:
         )
         trace_df.attrs["shock_step"] = 30
 
+        stage1_history: list[Stage1Output] = []
+        for t in range(60):
+            h_cur = int(horizons[t])
+            is_frozen = 30 <= t < 44
+            errs = np.full(5, 0.4, dtype=np.float64)
+            if 30 <= t < 36:
+                errs[:] = 6.0
+            snap = ZoneGateSnapshot(
+                zone_id=0,
+                forecasts=np.full(5, 5.0),
+                trusted_leads=np.array([k < h_cur for k in range(5)], dtype=np.bool_),
+                trusted_horizon=h_cur,
+                window_frozen=is_frozen,
+                steps_frozen=(t - 29) if is_frozen else 0,
+                normalized_errors=errs,
+                thresholds=np.full(5, 2.0),
+                aci_buffer=0.5,
+                continuous_target=4.0,
+            )
+            stage1_history.append(
+                Stage1Output(
+                    zone_snapshots=(snap,),
+                    continuous_targets=np.array([4.0]),
+                    trusted_horizons=np.array([h_cur], dtype=np.int64),
+                )
+            )
+
         plot_dir = out_dir / "plots"
-        plot_paths = generate_benchmark_plots(raw_df, phase_df, trace_df, plot_dir)
+        plot_paths = generate_benchmark_plots(
+            raw_df,
+            phase_df,
+            trace_df,
+            plot_dir,
+            sample_stage1_history=stage1_history,
+            trace_zone_id=0,
+            trace_shock_step=30,
+        )
         expected_names = {
             "fulfilment_by_scenario.png",
             "phase_dominance_heatmap.png",
             "horizon_shock_response.png",
+            "per_lead_gate_trace.png",
         }
         assert {p.name for p in plot_paths} == expected_names
         for path in plot_paths:
             assert path.is_file()
-            header = path.read_bytes()[:8]
-            assert header == b"\x89PNG\r\n\x1a\n"
+            assert path.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+        # Also test standalone plot_per_lead_gate_trace directly.
+        direct_png = plot_per_lead_gate_trace(
+            stage1_history, zone_id=0, shock_step=30, output_path=tmp_path / "direct_gate.png"
+        )
+        assert direct_png.is_file() and direct_png.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
