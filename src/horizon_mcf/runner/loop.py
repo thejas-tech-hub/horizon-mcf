@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from functools import lru_cache
 import subprocess
 import time
@@ -20,7 +20,6 @@ from horizon_mcf.contracts import (
     Stage1Output,
     Stage1Planner,
     Stage2Dispatcher,
-    StepMetrics,
     ZoneGateSnapshot,
 )
 from horizon_mcf.simulator.env import FleetEnv
@@ -382,6 +381,17 @@ def _detect_stage1_warmup_steps(stage1: object | None) -> int:
     return 0
 
 
+def _detect_stage1_h_max(stage1: object | None) -> int:
+    """Infer Stage 1 maximum forecast horizon ``H_max`` from planner attributes."""
+    if stage1 is None:
+        return 0
+    for attr in ("H_max", "h_max"):
+        val = getattr(stage1, attr, None)
+        if isinstance(val, (int, np.integer)) and not isinstance(val, bool) and val >= 0:
+            return int(val)
+    return 0
+
+
 def _extract_aci_empirical_coverage(stage1: object | None) -> float:
     """Extract mean ACI empirical coverage from ``stage1`` when available, else NaN."""
     if stage1 is None:
@@ -476,17 +486,18 @@ def run_episode(
         next_state, raw_metrics = env.step_dispatch(action)
         next_state.validate_invariants()
 
-        step_metrics = StepMetrics(
-            step=raw_metrics.step,
-            requests_arrived=raw_metrics.requests_arrived,
-            requests_served=raw_metrics.requests_served,
-            fulfilment_rate=raw_metrics.fulfilment_rate,
-            total_queue=raw_metrics.total_queue,
-            jains_index=raw_metrics.jains_index,
-            mean_trusted_horizon=mean_trusted_horizon,
-            decision_latency_ms=decision_latency_ms,
+        records.append(
+            {
+                "step": raw_metrics.step,
+                "requests_arrived": raw_metrics.requests_arrived,
+                "requests_served": raw_metrics.requests_served,
+                "fulfilment_rate": raw_metrics.fulfilment_rate,
+                "total_queue": raw_metrics.total_queue,
+                "jains_index": raw_metrics.jains_index,
+                "mean_trusted_horizon": mean_trusted_horizon,
+                "decision_latency_ms": decision_latency_ms,
+            }
         )
-        records.append(asdict(step_metrics))
 
     steps_df = pd.DataFrame(records, columns=_STEP_COLUMNS)
 
@@ -509,11 +520,13 @@ def run_episode(
         gate_diag = _empty_gate_diagnostics()
     else:
         warmup_steps = _detect_stage1_warmup_steps(stage1)
+        h_max = _detect_stage1_h_max(stage1)
+        effective_warmup = warmup_steps + h_max
         gate_diag = compute_gate_diagnostics(
             stage1_history,
             shock_step=shock_step,
             shock_zones=shock_zones,
-            warmup_steps=warmup_steps,
+            warmup_steps=effective_warmup,
         )
 
     aci_coverage = _extract_aci_empirical_coverage(stage1)

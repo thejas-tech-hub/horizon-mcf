@@ -119,6 +119,12 @@ def test_persistent_shock_requires_reallocation_with_spare_citywide_capacity(
 ) -> None:
     spec = catalog["shock"]
     assert spec.shock_step == 150
+    assert spec.phases == (
+        PhaseWindow("calm", 0, 150),
+        PhaseWindow("shock_onset", 150, 165),
+        PhaseWindow("shock_impact", 165, 210),
+        PhaseWindow("persistent_stabilization", 210, 400),
+    )
     assert 1 <= len(spec.shock_zones) <= 2
     rates = _episode_rates(spec)
     start = spec.shock_step

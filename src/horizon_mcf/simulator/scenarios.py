@@ -218,13 +218,24 @@ def _build_scenario(
 def get_benchmark_scenarios() -> dict[str, ScenarioSpec]:
     """Build six fixed benchmarks with common fleet and observation settings.
 
-    The plain shock starts at 54% base load. A fivefold jump in one of eight
-    zones yields 81% citywide load and 270% of local fair-share capacity.
-    The 19% citywide margin helps absorb trips and Poisson bursts.
-    Drift transfers up to 30% of each zone's base rate between equal groups.
-    The long run starts at 55% to keep shocks in the receiving group below
-    the citywide ceiling in both directions of drift. In shock-in-drift and
-    long-run episodes, each relocation batch has a 15% chance of one extra step.
+    The plain ``shock`` scenario starts at 54% base load and applies a
+    **persistent** fivefold jump on zone 0 across the entire post-shock
+    interval ``[150, 400)`` (demand never reverts to baseline; recovery in
+    this regime means fleet and forecaster adaptation to the new 81% citywide
+    load and 270% local fair-share load). Its post-shock phases distinguish
+    acute adaptation (``shock_onset`` ``[150, 165)``), short-term shock load
+    (``shock_impact`` ``[165, 210)``), and long-run stabilization under
+    persistent 5x demand (``persistent_stabilization`` ``[210, 400)``).
+
+    By contrast, ``shock_in_drift`` applies a temporary 60-step 5x shock on
+    zone 0 during ``[500, 560)`` before demand reverts to the ongoing 30%
+    spatial drift during ``recovery`` ``[560, 700)`` and ``drift_post``
+    ``[700, 1000)``. Similarly, ``long_run`` starts at 55% load, reverses
+    spatial drift mid-episode, and applies two temporary 200-step 5x shocks
+    (``[1400, 1600)`` on zone 4 and ``[3700, 3900)`` on zone 0) that revert
+    to the drifting baseline during ``recovery`` ``[1600, 2300)`` and
+    ``second_recovery`` ``[3900, 5000)``. In ``shock_in_drift`` and
+    ``long_run``, each relocation batch has a 15% chance of one extra step.
     """
     return {
         "stable": _build_scenario("stable", (("calm", 0, 300),)),
@@ -233,7 +244,12 @@ def get_benchmark_scenarios() -> dict[str, ScenarioSpec]:
         ),
         "shock": _build_scenario(
             "shock",
-            (("calm", 0, 150), ("shock_impact", 150, 190), ("recovery", 190, 400)),
+            (
+                ("calm", 0, 150),
+                ("shock_onset", 150, 165),
+                ("shock_impact", 165, 210),
+                ("persistent_stabilization", 210, 400),
+            ),
             base_utilization=0.54,
             shocks=((150, 400, (0,)),),
         ),
