@@ -7,15 +7,20 @@ and the observed ``actual`` at ``t``:
 * Threshold ``thr_h = max(min_threshold, P99(window_h))`` computed from the
   calibration window *before* this step's error is added. Empty window gives
   ``min_threshold``.
-* Warm-up: while ``len(window_h) < warmup_steps`` the lead never violates (it is
-  trusted) and its errors fill the window, subject to the freeze rule below.
+* Cold start / warm-up (earned trust): every lead starts *untrusted* (``H = 0``).
+  While ``len(window_h) < warmup_steps`` lead ``h`` stays untrusted but never
+  violates, so warm-up alone never triggers a freeze; its errors fill the window.
+  Once the window holds ``warmup_steps`` errors the lead is scored normally and
+  earns trust unless it trips. Lead ``h`` is first scored at step ``h``, so the
+  full horizon ``H = h_max`` is reachable from step ``warmup_steps + h_max`` on.
 * Violation ``v_h = e_h > thr_h``. Lead ``h`` is distrusted when
   ``e_h > 3 * thr_h`` (instant trip) or ``sum(last 3 v_h) >= 2``; otherwise trusted.
-* Leads with no matured forecast yet (NaN) are trusted, non-violating and unscored.
+* Leads with no matured forecast yet (NaN) are untrusted, non-violating and unscored.
 
 Freeze state machine (per zone):
 
-* Enter: an unfrozen zone freezes on the step any lead flips trusted -> distrusted.
+* Enter: an unfrozen zone freezes on the step any lead flips trusted -> distrusted
+  (only a lead that has earned trust can flip, so warm-up never freezes).
 * While frozen no errors are appended to any window (a shock cannot inflate its
   own threshold) and ``steps_frozen`` counts frozen steps, including the entry step.
 * ``consecutive_good_steps`` counts steps with no violation on any lead; any
@@ -143,7 +148,7 @@ class ZoneTrustGate:
             _SortedRollingWindow(self.window_size) for _ in range(self.h_max)
         ]
         self.violations: list[deque[bool]] = [deque(maxlen=3) for _ in range(self.h_max)]
-        self.trusted = np.ones(self.h_max, dtype=bool)
+        self.trusted = np.zeros(self.h_max, dtype=bool)  # trust is earned, not granted
         self.window_frozen = False
         self.steps_frozen = 0
         self.consecutive_good_steps = 0
@@ -177,6 +182,8 @@ class ZoneTrustGate:
         any_violation = False
         for h in range(self.h_max):
             if not scored[h] or len(self.windows[h]) < self.warmup_steps:
+                # Uncalibrated: untrusted, but not a violation (no freeze, no trip).
+                new_trusted[h] = False
                 self.violations[h].append(False)
                 continue
             violated = bool(errors[h] > thr[h])
@@ -220,6 +227,7 @@ class MultiZoneTrustGate:
         if num_zones < 1:
             raise ValueError(f"num_zones must be >= 1, got {num_zones}")
         self.zones = [ZoneTrustGate(**kwargs) for _ in range(num_zones)]  # type: ignore[arg-type]
+        self.warmup_steps = self.zones[0].warmup_steps
 
     def reset(self) -> None:
         for z in self.zones:

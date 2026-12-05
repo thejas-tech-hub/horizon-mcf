@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from horizon_mcf.forecasting.rls import MultiZoneRLSForecaster, PerLeadRLSForecaster
+from horizon_mcf.forecasting.rls import N_FEATURES, MultiZoneRLSForecaster, PerLeadRLSForecaster
 from horizon_mcf.forecasting.trust_gate import (
     MultiZoneTrustGate,
     ZoneTrustGate,
@@ -33,9 +33,12 @@ def calibrated_gate() -> tuple[ZoneTrustGate, float]:
     Warm-up is filled with the max error first so no later calibration error exceeds P99.
     """
     gate = ZoneTrustGate(h_max=H)
-    for e in np.concatenate([np.ones(gate.warmup_steps), np.linspace(0.0, 1.0, 300 - gate.warmup_steps)]):
+    errs = np.concatenate([np.ones(gate.warmup_steps), np.linspace(0.0, 1.0, 300 - gate.warmup_steps)])
+    for k, e in enumerate(errs):
         st = step(gate, [e] * H)
-        assert st.trusted_horizon == H
+        # Trust is earned: untrusted until each window holds warmup_steps errors.
+        assert st.trusted_horizon == (0 if k < gate.warmup_steps else H)
+        assert not st.window_frozen
     thr = float(gate.thresholds()[0])
     assert 0.9 < thr <= 1.0
     return gate, thr
@@ -117,6 +120,27 @@ def test_rls_covariance_bounded_over_5000_calm_steps_then_shock() -> None:
     np.testing.assert_allclose(out.forecasts, 100.0, rtol=1e-2)
 
 
+def test_rls_ema_alpha_validation() -> None:
+    for bad in (0.0, -0.1, 1.5, float("nan")):
+        with pytest.raises(ValueError):
+            PerLeadRLSForecaster(ema_fast_alpha=bad)
+        with pytest.raises(ValueError):
+            PerLeadRLSForecaster(ema_slow_alpha=bad)
+    PerLeadRLSForecaster(ema_fast_alpha=1.0, ema_slow_alpha=1.0)
+
+
+def test_rls_diag_floor_survives_trace_scaling() -> None:
+    # One huge and one tiny diagonal entry: the trace cap's uniform rescale would push
+    # the tiny entry below min_diag unless the floor is applied after the rescale.
+    f = PerLeadRLSForecaster(h_max=1, lam=1.0, min_diag=1e-3, max_trace=1.0)
+    f.covs[0] = np.diag([100.0, 1e-3, 1e-3, 1e-3, 1e-3])
+    f._rls_update(0, np.zeros(N_FEATURES), 0.0)  # x = 0: P unchanged before safeguards
+    p = f.covs[0]
+    assert np.all(np.diagonal(p) >= f.min_diag)
+    assert float(np.trace(p)) <= f.max_trace + N_FEATURES * f.min_diag
+    np.testing.assert_array_equal(p, p.T)
+
+
 def test_rls_nonnegative_reset_and_validation() -> None:
     f = PerLeadRLSForecaster(h_max=H)
     seq = [50.0, 50.0, 0.0, 0.0, 0.0, 80.0, 0.0, 0.0]
@@ -141,16 +165,38 @@ def test_rls_nonnegative_reset_and_validation() -> None:
 # ---------------------------------------------------------------------- Trust gate
 
 
-def test_warmup_trusts_and_threshold_floor() -> None:
+def test_warmup_untrusted_never_freezes_and_threshold_floor() -> None:
     gate = ZoneTrustGate(h_max=H)
-    for _ in range(gate.warmup_steps - 1):
-        st = step(gate, [50.0] * H)  # huge errors during warm-up never trip
-        assert st.trusted_horizon == H
+    np.testing.assert_array_equal(gate.trusted, False)  # cold start: H = 0
+    for _ in range(gate.warmup_steps):
+        st = step(gate, [50.0] * H)  # huge errors during warm-up never trip or freeze
+        assert st.trusted_horizon == 0
+        assert not st.trusted_leads.any()
+        assert not st.window_frozen and st.steps_frozen == 0
     zero = ZoneTrustGate(h_max=H)
     for _ in range(50):
         st = zero.update(10.0, np.full(H, 10.0))  # zero-variance demand
     np.testing.assert_array_equal(st.thresholds, 0.5)
     assert st.trusted_horizon == H
+
+
+def test_cold_start_earns_trust_lead_by_lead() -> None:
+    """Realistic cold start: lead h is first scored at step h, so H climbs 0 -> H_max."""
+    gate = ZoneTrustGate(h_max=H)
+    horizons = []
+    for t in range(gate.warmup_steps + H + 5):
+        fc = forecasts_for(np.full(H, 0.2))
+        fc[t:] = np.nan  # leads h > t have no matured forecast yet
+        st = gate.update(ACTUAL, fc)
+        horizons.append(st.trusted_horizon)
+        assert not st.window_frozen
+    assert horizons[0] == 0
+    assert horizons == sorted(horizons)  # monotone expansion, no unearned jump
+    # Lead h has warmup_steps errors after step warmup_steps + h - 1 and is trusted at the next.
+    w = gate.warmup_steps
+    assert horizons[w] == 0
+    assert [horizons[w + h] for h in range(1, H + 1)] == list(range(1, H + 1))
+    assert horizons[-1] == H
 
 
 def test_instant_3x_trip() -> None:
@@ -258,8 +304,9 @@ def test_single_zone_5x_shock_trace() -> None:
 
 def test_multizone_gate_shapes() -> None:
     g = MultiZoneTrustGate(2, h_max=H)
+    assert g.warmup_steps == g.zones[0].warmup_steps == 20
     sts = g.update(np.array([10.0, 20.0]), np.full((2, H), np.nan))
-    assert len(sts) == 2 and sts[1].trusted_horizon == H
+    assert len(sts) == 2 and sts[1].trusted_horizon == 0  # nothing calibrated yet
     with pytest.raises(ValueError):
         g.update(np.array([10.0]), np.full((2, H), 1.0))
 

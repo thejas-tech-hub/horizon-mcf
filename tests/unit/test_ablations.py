@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -12,6 +14,7 @@ from horizon_mcf.forecasting.ablations import (
     FastAdaptingRLSPlanner,
     compute_horizon_targets,
 )
+from horizon_mcf.forecasting import targets as targets_mod
 from horizon_mcf.runner.loop import HorizonMCFController, run_episode
 from horizon_mcf.simulator.demand import PoissonDemandGenerator
 from horizon_mcf.simulator.env import FleetEnv
@@ -63,7 +66,7 @@ class TestComputeHorizonTargets:
             idle=[3, 3, 3],
             in_transit=(
                 TransitBatch(origin=0, dest=1, count=1, eta=2),
-                TransitBatch(origin=0, dest=2, count=5, eta=4),
+                TransitBatch(origin=0, dest=2, count=9, eta=4),
             ),
             capacity_c=2.0,
         )
@@ -88,13 +91,20 @@ class TestComputeHorizonTargets:
             discount_gamma=0.5,
         )
 
-        expected_z0 = (2.0 + float(np.dot([10.0, 10.0, 10.0, 10.0], weights)) + 1.0) / 8.0 - 0.0
-        expected_z1 = (0.0 + float(np.dot([10.0, 10.0, 4.0, 4.0], weights)) + 0.0) / 8.0 - 1.0
-        expected_z2 = max(0.0, (0.0 + float(np.dot([4.0, 4.0, 4.0, 4.0], weights))) / 8.0 - 5.0)
+        w_sum = float(weights.sum())  # 1.875
+        # Rates in requests/step: queue/H, discounted demand / sum(w), buffer/H; then / c.
+        # Arrivals: ETA j counts (H - j + 1) / H -> ETA 2 of H=4 = 0.75, ETA 4 = 0.25.
+        expected_z0 = (2.0 / 4 + float(np.dot([10.0] * 4, weights)) / w_sum + 1.0 / 4) / 2.0
+        expected_z1 = (float(np.dot([10.0, 10.0, 4.0, 4.0], weights)) / w_sum) / 2.0 - 0.75
+        expected_z2 = max(0.0, (float(np.dot([4.0] * 4, weights)) / w_sum) / 2.0 - 9 * 0.25)
 
         assert targets.dtype == np.float64
         assert targets == pytest.approx([expected_z0, expected_z1, expected_z2])
+        assert targets == pytest.approx([5.375, 3.65, 0.0])
         assert expected_z2 == 0.0
+
+    def test_single_shared_implementation(self) -> None:
+        assert compute_horizon_targets is targets_mod.compute_horizon_targets
 
 
 class TestFastAdaptingRLSPlanner:
@@ -240,6 +250,47 @@ class TestCUSUMResetPlanner:
         assert horizons_z0[offset + cooldown] == h_max
         assert frozen_z0[offset + cooldown] is False
         assert steps_frozen_z0[offset + cooldown] == 0
+
+
+class TestACIParity:
+    @pytest.mark.parametrize("factory", [FastAdaptingRLSPlanner, CUSUMResetPlanner])
+    def test_use_aci_default_exposes_coverage_and_buffers(self, factory: type) -> None:
+        planner = factory()
+        assert planner.use_aci is True
+        assert np.isnan(planner.empirical_coverage)
+        rng = np.random.default_rng(5)
+        for step in range(40):
+            out = planner.plan(_make_obs(rng.poisson([10.0, 10.0]).astype(np.float64), step=step))
+            assert all(s.aci_buffer >= 0.0 for s in out.zone_snapshots)
+            assert np.all(out.continuous_targets >= 0.0)
+        assert 0.0 <= planner.empirical_coverage <= 1.0
+        assert len(planner._aci) == 2
+        assert all(isinstance(b, targets_mod.ACINewsvendorBuffer) for b in planner._aci)
+        planner.reset()
+        assert np.isnan(planner.empirical_coverage)
+
+    @pytest.mark.parametrize("factory", [FastAdaptingRLSPlanner, CUSUMResetPlanner])
+    def test_aci_buffer_enters_target_and_can_be_disabled(self, factory: type) -> None:
+        def obs_at(d: np.ndarray, step: int) -> FleetObservation:
+            # Travel time 3 -> tau = 3, so the ACI window covers unobserved future demand.
+            transit = np.full((2, 2), 3, dtype=np.int64)
+            np.fill_diagonal(transit, 0)
+            return replace(_make_obs(d, step=step), transit_matrix=transit)
+
+        on, off = factory(), factory(use_aci=False)
+        rng = np.random.default_rng(11)
+        for step in range(60):
+            obs = obs_at(rng.poisson([20.0, 20.0]).astype(np.float64), step)
+            out_on = on.plan(obs)
+            out_off = off.plan(obs)
+            assert all(s.aci_buffer == 0.0 for s in out_off.zone_snapshots)
+        assert np.isnan(off.empirical_coverage)
+        assert [b.tau for b in on._aci] == [3, 3]
+        buf = np.array([s.aci_buffer for s in out_on.zone_snapshots])
+        assert np.all(buf > 0.0)
+        fc = np.stack([s.forecasts for s in out_on.zone_snapshots])
+        expected = compute_horizon_targets(obs, fc, out_on.trusted_horizons, buf, H_max=5)
+        np.testing.assert_allclose(out_on.continuous_targets, expected, rtol=1e-12)
 
 
 class TestClosedLoopAblationSmoke:
