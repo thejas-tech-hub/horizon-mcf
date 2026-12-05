@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pickle
 from dataclasses import replace
 
 import numpy as np
@@ -31,6 +32,7 @@ _EPISODE_STEPS = {
     "false_alarm": 300,
     "long_run": 5_000,
 }
+_DELAYED_SCENARIOS = ("shock_in_drift", "long_run")
 
 
 @pytest.fixture(scope="module")
@@ -60,6 +62,8 @@ def test_phase_coverage_and_expected_capacity(
     assert 40 <= obs.total_vehicles == spec.total_vehicles <= 60
     assert obs.capacity_c == spec.capacity_c
     assert env.max_cycles == spec.steps
+    expected_delay = 0.15 if name in _DELAYED_SCENARIOS else 0.0
+    assert env.transit_delay_probability == spec.transit_delay_probability == expected_delay
     assert spec.phases[0].start_step == 0
     assert spec.phases[-1].end_step == spec.steps
     assert len({phase.name for phase in spec.phases}) == len(spec.phases)
@@ -183,6 +187,42 @@ def test_long_run_reverses_drift_and_shocks_both_groups(catalog: dict[str, Scena
     np.testing.assert_array_equal(rates[:, -1], rates[:, 3_900])
 
 
+@pytest.mark.parametrize("name", _DELAYED_SCENARIOS)
+def test_delayed_scenarios_replay_bit_for_bit(catalog: dict[str, ScenarioSpec], name: str) -> None:
+    spec = catalog[name]
+    env, replay = spec.env_factory(seed=42), spec.env_factory(seed=42)
+    assert pickle.dumps(env.current_state) == pickle.dumps(replay.current_state)
+
+    transit_matrix = env.observation.transit_matrix
+    observed_delays: set[int] = set()
+    for step in range(spec.steps):
+        # Reuse each route only after its previous trip must have arrived.
+        origin = step % spec.num_zones
+        dest = (origin + 1) % spec.num_zones
+        flows = np.diag(env.observation.idle_vehicles)
+        if flows[origin, origin]:
+            flows[origin, origin] -= 1
+            flows[origin, dest] = 1
+
+        action = DispatchAction(flows)
+        state, metrics = env.step_dispatch(action)
+        assert pickle.dumps((state, metrics)) == pickle.dumps(replay.step_dispatch(action))
+        if flows[origin, dest]:
+            remaining_eta = next(
+                (
+                    batch.eta
+                    for batch in state.observation.in_transit
+                    if (batch.origin, batch.dest) == (origin, dest)
+                ),
+                0,
+            )
+            nominal_eta_after_tick = int(transit_matrix[origin, dest]) - 1
+            observed_delays.add(remaining_eta - nominal_eta_after_tick)
+
+    assert observed_delays == {0, 1}
+    assert not env.agents and not replay.agents
+
+
 def test_env_samples_the_scheduled_rates_and_handles_terminal_snapshot(
     catalog: dict[str, ScenarioSpec],
 ) -> None:
@@ -190,14 +230,14 @@ def test_env_samples_the_scheduled_rates_and_handles_terminal_snapshot(
     seed = 23
     env = spec.env_factory(seed=seed)
     replay = spec.env_factory()
-    _, infos = replay.reset(seed=seed)
+    replay.reset(seed=seed)
     np.testing.assert_array_equal(
         replay.observation.observed_demand, env.observation.observed_demand
     )
     # The first draw from FleetEnv's RNG is the seed passed to the demand generator.
     reference_rng = np.random.default_rng(int(np.random.default_rng(seed).integers(2**63)))
     rates = _episode_rates(spec)
-    initial_state = infos["zone_0"]["fleet_state"]
+    initial_state = replay.current_state
     np.testing.assert_array_equal(initial_state.true_demand, reference_rng.poisson(rates[:, 0]))
 
     for step in range(1, spec.steps + 1):
@@ -211,7 +251,7 @@ def test_env_samples_the_scheduled_rates_and_handles_terminal_snapshot(
     assert spec.true_future_rates(0, 0).shape == (spec.num_zones, 0)
 
 
-def test_oracle_uses_future_means_and_exact_stage1c_target(
+def test_oracle_normalizes_future_rates_and_weights_arrivals_by_eta(
     catalog: dict[str, ScenarioSpec],
 ) -> None:
     spec = replace(catalog["shock"], capacity_c=1.5)
@@ -220,12 +260,18 @@ def test_oracle_uses_future_means_and_exact_stage1c_target(
     original = spec.env_factory(seed=19).observation
     idle = original.idle_vehicles.copy()
     idle[0] -= 6
+    idle[3] -= 4
     obs = replace(
         original,
         step=148,
         queues=np.arange(spec.num_zones, dtype=np.float64),
         idle_vehicles=idle,
-        in_transit=(TransitBatch(0, 1, 5, 2), TransitBatch(0, 2, 1, 4)),
+        in_transit=(
+            TransitBatch(0, 1, 2, 2),
+            TransitBatch(0, 1, 3, 3),
+            TransitBatch(0, 2, 1, 4),
+            TransitBatch(3, 4, 4, 1),
+        ),
     )
     obs.validate_invariants()
     plan = planner.plan(obs)
@@ -234,11 +280,13 @@ def test_oracle_uses_future_means_and_exact_stage1c_target(
     expected[0, 1:] *= 5.0  # The first lead is step 149, then the shock starts at 150.
     np.testing.assert_array_equal(fc, expected)
     incoming = np.zeros(spec.num_zones)
-    incoming[1] = 5
-    discounted_demand = expected @ np.array([1.0, 0.95, 0.95**2])
-    target = np.maximum(0.0, (obs.queues + discounted_demand) / (obs.capacity_c * 3) - incoming)
+    incoming[1] = 2 * (2 / 3) + 3 * (1 / 3)  # ETA-weighted credit; the ETA-4 batch is beyond H_max=3
+    incoming[4] = 4
+    discounted_rate = np.average(expected, axis=1, weights=[1.0, 0.95, 0.95**2])
+    target = np.maximum(0.0, (obs.queues / 3 + discounted_rate) / obs.capacity_c - incoming)
     np.testing.assert_allclose(plan.continuous_targets, target)
-    assert plan.continuous_targets[1] == 0.0
+    assert plan.continuous_targets[1] > 0.0
+    assert plan.continuous_targets[4] == 0.0
     np.testing.assert_array_equal(plan.trusted_horizons, 3)
     for snapshot, zone_target in zip(plan.zone_snapshots, target):
         assert snapshot.trusted_leads.all()

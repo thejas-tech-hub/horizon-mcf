@@ -34,8 +34,11 @@ Covariance windup protection
 ----------------------------
 With forgetting ``lam < 1`` and calm (unexciting) demand, ``P`` grows like
 ``1/lam`` per step in unexcited directions. After every update ``P`` is
-symmetrized, its diagonal floored at ``min_diag``, and its trace capped at
-``max_trace`` (uniform rescale), keeping 5,000+ step runs finite.
+symmetrized, its trace capped at ``max_trace`` (uniform rescale), and then its
+diagonal floored at ``min_diag``, keeping 5,000+ step runs finite. The floor is
+applied last so the uniform rescale cannot push a diagonal entry below
+``min_diag``; the trace may therefore exceed ``max_trace`` by at most
+``N_FEATURES * min_diag``.
 """
 
 from __future__ import annotations
@@ -82,6 +85,10 @@ class PerLeadRLSForecaster:
             raise ValueError(f"lam must be in (0, 1], got {lam}")
         if init_cov <= 0.0 or min_diag <= 0.0 or max_trace <= 0.0:
             raise ValueError("init_cov, min_diag and max_trace must be > 0")
+        if not 0.0 < ema_fast_alpha <= 1.0:
+            raise ValueError(f"ema_fast_alpha must be in (0, 1], got {ema_fast_alpha}")
+        if not 0.0 < ema_slow_alpha <= 1.0:
+            raise ValueError(f"ema_slow_alpha must be in (0, 1], got {ema_slow_alpha}")
         self.h_max = h_max
         self.lam = lam
         self.init_cov = init_cov
@@ -112,11 +119,12 @@ class PerLeadRLSForecaster:
         w += k * (y - float(w @ x))
         p = (p - np.outer(k, px)) / self.lam
         p = 0.5 * (p + p.T)
-        diag = np.diagonal(p).copy()
-        np.fill_diagonal(p, np.maximum(diag, self.min_diag))
         tr = float(np.trace(p))
         if tr > self.max_trace:
             p *= self.max_trace / tr
+        # Floor after the rescale so scaling cannot push the diagonal below min_diag.
+        diag = np.diagonal(p).copy()
+        np.fill_diagonal(p, np.maximum(diag, self.min_diag))
         self.covs[h_idx] = p
 
     def update(self, actual: float) -> RLSStep:
