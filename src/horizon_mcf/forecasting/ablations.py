@@ -8,6 +8,12 @@ import numpy as np
 
 from horizon_mcf.contracts import FleetObservation, Stage1Output, ZoneGateSnapshot
 from horizon_mcf.forecasting.rls import MultiZoneRLSForecaster
+from horizon_mcf.forecasting.targets import (
+    ACINewsvendorBuffer,
+    _build_aci,
+    _update_aci,
+    compute_horizon_targets,
+)
 
 __all__ = [
     "compute_horizon_targets",
@@ -27,64 +33,24 @@ def _normalized_forecast_errors(
     return errors
 
 
-def compute_horizon_targets(
+def _aci_step(
+    planner: FastAdaptingRLSPlanner | CUSUMResetPlanner,
     obs: FleetObservation,
     forecasts: np.ndarray,
     effective_horizons: np.ndarray,
-    buffers: np.ndarray | None = None,
-    H_max: int = 5,
-    discount_gamma: float = 0.95,
-) -> np.ndarray:
-    """Compute continuous vehicle targets per zone from gated multi-lead forecasts.
+) -> np.ndarray | None:
+    """Advance the planner's ACI buffers (built lazily from ``obs``); None if ``use_aci`` is off."""
+    if not planner.use_aci:
+        return None
+    if len(planner._aci) != int(obs.num_zones):
+        planner._aci = _build_aci(obs, planner.H_max)
+    return _update_aci(planner._aci, obs, forecasts, effective_horizons)
 
-    For each zone ``i`` and lead ``h in 1..H_max``:
-    - uses ``forecasts[i, h - 1]`` when ``h <= effective_horizons[i]``
-    - falls back to ``obs.observed_demand[i]`` when ``h > effective_horizons[i]``
 
-    Discounted horizon demand is ``sum_{h=1}^{H_max} discount_gamma**(h-1) * d_hat[i, h]``,
-    yielding:
-        ``max(0.0, (queue_i + discounted_demand_i + buffer_i) / (c * H_max)
-                   - obs.arriving_within(H_max)_i)``.
-    """
-    if not isinstance(H_max, (int, np.integer)) or isinstance(H_max, bool) or H_max < 1:
-        raise ValueError(f"H_max must be an integer >= 1, got {H_max!r}")
-    if not np.isfinite(discount_gamma) or not (0.0 < discount_gamma <= 1.0):
-        raise ValueError(f"discount_gamma must be in (0, 1], got {discount_gamma!r}")
-
-    n = int(obs.num_zones)
-    h_max = int(H_max)
-
-    fc = np.asarray(forecasts, dtype=np.float64)
-    if fc.shape != (n, h_max):
-        raise ValueError(f"forecasts must have shape ({n}, {h_max}), got {fc.shape}")
-    if not np.all(np.isfinite(fc)):
-        raise ValueError("forecasts must contain finite values")
-
-    eff_h = np.asarray(effective_horizons, dtype=np.int64)
-    if eff_h.shape != (n,):
-        raise ValueError(f"effective_horizons must have shape ({n},), got {eff_h.shape}")
-    if np.any((eff_h < 0) | (eff_h > h_max)):
-        raise ValueError(f"effective_horizons must be within [0, {h_max}]")
-
-    if buffers is None:
-        buf = np.zeros(n, dtype=np.float64)
-    else:
-        buf = np.asarray(buffers, dtype=np.float64)
-        if buf.shape != (n,) or not np.all(np.isfinite(buf)):
-            raise ValueError(f"buffers must be finite with shape ({n},)")
-
-    leads = np.arange(1, h_max + 1, dtype=np.int64)[None, :]
-    use_forecast = leads <= eff_h[:, None]
-    observed_fallback = np.broadcast_to(obs.observed_demand[:, None], (n, h_max))
-    blended_demand = np.where(use_forecast, fc, observed_fallback)
-
-    weights = float(discount_gamma) ** np.arange(h_max, dtype=np.float64)
-    discounted_demand = blended_demand @ weights
-
-    arriving = obs.arriving_within(h_max).astype(np.float64)
-    denom = float(obs.capacity_c) * float(h_max)
-    targets = np.maximum(0.0, (obs.queues + discounted_demand + buf) / denom - arriving)
-    return targets.astype(np.float64)
+def _mean_coverage(aci: list[ACINewsvendorBuffer]) -> float:
+    """Mean ``empirical_coverage`` over zones scored so far; NaN before any."""
+    cov = [c for c in (b.empirical_coverage for b in aci) if np.isfinite(c)]
+    return float(np.mean(cov)) if cov else float("nan")
 
 
 class FastAdaptingRLSPlanner:
@@ -92,7 +58,9 @@ class FastAdaptingRLSPlanner:
 
     Uses ``MultiZoneRLSForecaster`` with a fast forgetting factor (default ``0.90``
     vs. ``0.995`` in HORIZON-MCF) and always exposes ``trusted_horizon = H_max``
-    with all leads trusted.
+    with all leads trusted. With ``use_aci=True`` (default) it adds the same per-zone
+    :class:`ACINewsvendorBuffer` and target formula as HORIZON-MCF, so comparisons
+    isolate forecasting/gating.
     """
 
     def __init__(
@@ -107,6 +75,7 @@ class FastAdaptingRLSPlanner:
         max_trace: float = 1e4,
         ema_fast_alpha: float = 0.3,
         ema_slow_alpha: float = 0.05,
+        use_aci: bool = True,
     ) -> None:
         if num_zones is not None and (
             not isinstance(num_zones, (int, np.integer))
@@ -123,6 +92,8 @@ class FastAdaptingRLSPlanner:
         if not np.isfinite(discount_gamma) or not (0.0 < discount_gamma <= 1.0):
             raise ValueError(f"discount_gamma must be in (0, 1], got {discount_gamma!r}")
 
+        self.use_aci = bool(use_aci)
+        self._aci: list[ACINewsvendorBuffer] = []
         self._configured_num_zones: int | None = int(num_zones) if num_zones is not None else None
         self.forgetting_factor = float(forgetting_factor)
         self.H_max = int(H_max)
@@ -147,6 +118,11 @@ class FastAdaptingRLSPlanner:
         """Underlying multi-zone RLS forecaster (lazily created on first ``plan`` if unconfigured)."""
         return self._rls
 
+    @property
+    def empirical_coverage(self) -> float:
+        """Mean ACI coverage over scored zones; NaN before any (or with ``use_aci=False``)."""
+        return _mean_coverage(self._aci)
+
     def _ensure_initialized(self, num_zones: int) -> MultiZoneRLSForecaster:
         if self._rls is None:
             self._rls = MultiZoneRLSForecaster(num_zones, **self._rls_kwargs)
@@ -160,7 +136,8 @@ class FastAdaptingRLSPlanner:
         return self._rls
 
     def reset(self) -> None:
-        """Reset per-zone RLS forecaster state for a new episode."""
+        """Reset per-zone RLS forecaster and ACI state for a new episode."""
+        self._aci = []
         if self._configured_num_zones is None:
             self._rls = None
         elif self._rls is not None:
@@ -174,11 +151,12 @@ class FastAdaptingRLSPlanner:
 
         forecasts = np.stack([step.forecasts for step in rls_steps], axis=0)
         effective_horizons = np.full(n, self.H_max, dtype=np.int64)
+        buffers = _aci_step(self, obs, forecasts, effective_horizons)
         continuous_targets = compute_horizon_targets(
             obs,
             forecasts,
             effective_horizons,
-            buffers=None,
+            buffers=buffers,
             H_max=self.H_max,
             discount_gamma=self.discount_gamma,
         )
@@ -200,7 +178,7 @@ class FastAdaptingRLSPlanner:
                     steps_frozen=0,
                     normalized_errors=errors,
                     thresholds=inf_thresholds,
-                    aci_buffer=0.0,
+                    aci_buffer=0.0 if buffers is None else float(buffers[zone_id]),
                     continuous_target=float(continuous_targets[zone_id]),
                 )
             )
@@ -221,7 +199,8 @@ class CUSUMResetPlanner:
     while in cooldown). When ``max(S_pos, S_neg) > cusum_threshold``, the zone's
     RLS forecaster is reset, its CUSUM statistics are zeroed, and
     ``trusted_horizon`` is held at ``0`` for ``cooldown_steps`` steps before
-    restoring ``H_max``.
+    restoring ``H_max``. With ``use_aci=True`` (default) it adds the same per-zone
+    :class:`ACINewsvendorBuffer` as HORIZON-MCF (not reset on a CUSUM trip).
     """
 
     def __init__(
@@ -242,6 +221,7 @@ class CUSUMResetPlanner:
         max_trace: float = 1e4,
         ema_fast_alpha: float = 0.3,
         ema_slow_alpha: float = 0.05,
+        use_aci: bool = True,
     ) -> None:
         if num_zones is not None and (
             not isinstance(num_zones, (int, np.integer))
@@ -286,6 +266,8 @@ class CUSUMResetPlanner:
         self.baseline_window = int(baseline_window)
         self.warmup_steps = int(warmup_steps)
         self.min_baseline_std = float(min_baseline_std)
+        self.use_aci = bool(use_aci)
+        self._aci: list[ACINewsvendorBuffer] = []
         self._rls_kwargs: dict[str, float] = {
             "h_max": self.H_max,
             "lam": self.forgetting_factor,
@@ -309,6 +291,11 @@ class CUSUMResetPlanner:
     def rls(self) -> MultiZoneRLSForecaster | None:
         """Underlying multi-zone RLS forecaster."""
         return self._rls
+
+    @property
+    def empirical_coverage(self) -> float:
+        """Mean ACI coverage over scored zones; NaN before any (or with ``use_aci=False``)."""
+        return _mean_coverage(self._aci)
 
     def _init_state(self, num_zones: int) -> None:
         self._rls = MultiZoneRLSForecaster(num_zones, **self._rls_kwargs)
@@ -341,7 +328,8 @@ class CUSUMResetPlanner:
         self._s_neg[zone_id] = 0.0
 
     def reset(self) -> None:
-        """Reset all per-zone RLS forecasters, CUSUM states, and baseline windows."""
+        """Reset all per-zone RLS forecasters, CUSUM states, baseline windows and ACI."""
+        self._aci = []
         if self._configured_num_zones is None:
             self._rls = None
             self._s_pos = np.zeros(0, dtype=np.float64)
@@ -417,11 +405,12 @@ class CUSUMResetPlanner:
             per_zone_frozen.append(in_cooldown)
             per_zone_steps_frozen.append(steps_left)
 
+        buffers = _aci_step(self, obs, forecasts, effective_horizons)
         continuous_targets = compute_horizon_targets(
             obs,
             forecasts,
             effective_horizons,
-            buffers=None,
+            buffers=buffers,
             H_max=self.H_max,
             discount_gamma=self.discount_gamma,
         )
@@ -443,7 +432,7 @@ class CUSUMResetPlanner:
                     steps_frozen=per_zone_steps_frozen[z],
                     normalized_errors=per_zone_errors[z],
                     thresholds=thresholds,
-                    aci_buffer=0.0,
+                    aci_buffer=0.0 if buffers is None else float(buffers[z]),
                     continuous_target=float(continuous_targets[z]),
                 )
             )

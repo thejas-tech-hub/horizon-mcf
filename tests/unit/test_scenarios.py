@@ -280,7 +280,7 @@ def test_oracle_normalizes_future_rates_and_weights_arrivals_by_eta(
     expected[0, 1:] *= 5.0  # The first lead is step 149, then the shock starts at 150.
     np.testing.assert_array_equal(fc, expected)
     incoming = np.zeros(spec.num_zones)
-    incoming[1] = 2 * (2 / 3) + 3 * (1 / 3)
+    incoming[1] = 2 * (2 / 3) + 3 * (1 / 3)  # ETA-weighted credit; the ETA-4 batch is beyond H_max=3
     incoming[4] = 4
     discounted_rate = np.average(expected, axis=1, weights=[1.0, 0.95, 0.95**2])
     target = np.maximum(0.0, (obs.queues / 3 + discounted_rate) / obs.capacity_c - incoming)

@@ -21,11 +21,27 @@ the buffer is ``0.0``.
 Planner
 -------
 Per step: RLS forecasts -> trust gate -> effective horizon ``H_eff`` -> service
-window sequence (forecasts up to ``H_eff``, latest observation beyond) -> discounted
-demand -> ACI buffer -> ``continuous_target``. ``forced_horizon`` replaces the gate's
+window sequence (forecasts up to ``H_eff``, latest observation beyond) -> ACI
+buffer -> :func:`compute_horizon_targets`. ``forced_horizon`` replaces the gate's
 ``H_i`` with a constant (fixed ``H = 0..H_max`` ablations) and changes nothing else.
 When forced, ``trusted_horizon`` / ``trusted_horizons`` report the horizon actually
 used; ``trusted_leads`` still shows the gate's verdict.
+
+Target formula (all terms in requests/step, then vehicles)
+----------------------------------------------------------
+With ``w_h = gamma**h`` for ``h = 0..H_max-1`` and blended sequence ``seq_i``::
+
+    rate_i   = (queue_i + buffer_i) / H_max + (w . seq_i) / sum(w)
+    target_i = max(0, rate_i / c - eta_weighted_arrivals_i)
+
+Normalizing by ``sum(w)`` (not ``H_max``) makes stationary demand ``mu`` with no
+queue, buffer or arrivals give exactly ``mu / c`` (``H_max`` would understate it by
+``1 - sum(w)/H_max``, 9.51% at ``gamma = 0.95, H_max = 5``). A batch with ETA ``j``
+counts ``(H_max - j + 1) / H_max`` vehicles: the share of the window it serves.
+
+Cold start: the gate starts with every lead untrusted (``H = 0``); see
+:mod:`horizon_mcf.forecasting.trust_gate`. ``warmup_steps`` is exposed so callers
+can mask the first ``warmup_steps + H_max`` steps as warm-up.
 """
 
 from __future__ import annotations
@@ -42,7 +58,12 @@ from horizon_mcf.contracts import (
 from horizon_mcf.forecasting.rls import MultiZoneRLSForecaster
 from horizon_mcf.forecasting.trust_gate import MultiZoneTrustGate, _SortedRollingWindow
 
-__all__ = ["ACINewsvendorBuffer", "HorizonStage1Planner"]
+__all__ = [
+    "ACINewsvendorBuffer",
+    "HorizonStage1Planner",
+    "compute_eta_weighted_arrivals",
+    "compute_horizon_targets",
+]
 
 
 class ACINewsvendorBuffer:
@@ -117,12 +138,121 @@ class ACINewsvendorBuffer:
         return self.buffer
 
 
+def compute_eta_weighted_arrivals(obs: FleetObservation, horizon: int) -> np.ndarray:
+    """Shape ``(N,)`` vehicle-equivalents arriving within ``horizon`` steps.
+
+    A batch with ``1 <= eta <= horizon`` counts ``count * (horizon - eta + 1) / horizon``
+    toward its destination (ETA 1 -> 1.0, ETA ``horizon`` -> ``1/horizon``); later
+    batches count 0.
+    """
+    if not isinstance(horizon, (int, np.integer)) or isinstance(horizon, bool) or horizon < 1:
+        raise ValueError(f"horizon must be an integer >= 1, got {horizon!r}")
+    arrivals = np.zeros(int(obs.num_zones), dtype=np.float64)
+    for batch in obs.in_transit:
+        if 1 <= batch.eta <= horizon:
+            arrivals[batch.dest] += batch.count * (horizon - batch.eta + 1) / horizon
+    return arrivals
+
+
+def _blend_sequences(obs: FleetObservation, forecasts: np.ndarray, effective_horizons: np.ndarray) -> np.ndarray:
+    """Per-zone service sequence: forecast for leads ``<= H_eff``, latest observation beyond."""
+    h_max = forecasts.shape[1]
+    leads = np.arange(1, h_max + 1, dtype=np.int64)[None, :]
+    observed = np.broadcast_to(np.asarray(obs.observed_demand, dtype=np.float64)[:, None], forecasts.shape)
+    return np.where(leads <= effective_horizons[:, None], forecasts, observed)
+
+
+def compute_horizon_targets(
+    obs: FleetObservation,
+    forecasts: np.ndarray,
+    effective_horizons: np.ndarray,
+    buffers: np.ndarray | None = None,
+    H_max: int = 5,
+    discount_gamma: float = 0.95,
+) -> np.ndarray:
+    """Continuous per-zone vehicle targets from gated multi-lead forecasts.
+
+    Lead ``h in 1..H_max`` uses ``forecasts[i, h - 1]`` when ``h <= effective_horizons[i]``
+    and ``obs.observed_demand[i]`` otherwise. With ``w = gamma**[0..H_max-1]``::
+
+        target_i = max(0, (queue_i / H_max + (w . seq_i) / sum(w) + buffer_i / H_max) / c
+                          - compute_eta_weighted_arrivals(obs, H_max)_i)
+
+    Under stationary demand ``mu`` with no queue, buffer or arrivals this is ``mu / c``.
+    """
+    if not isinstance(H_max, (int, np.integer)) or isinstance(H_max, bool) or H_max < 1:
+        raise ValueError(f"H_max must be an integer >= 1, got {H_max!r}")
+    if not np.isfinite(discount_gamma) or not (0.0 < discount_gamma <= 1.0):
+        raise ValueError(f"discount_gamma must be in (0, 1], got {discount_gamma!r}")
+
+    n = int(obs.num_zones)
+    h_max = int(H_max)
+
+    fc = np.asarray(forecasts, dtype=np.float64)
+    if fc.shape != (n, h_max):
+        raise ValueError(f"forecasts must have shape ({n}, {h_max}), got {fc.shape}")
+    if not np.all(np.isfinite(fc)):
+        raise ValueError("forecasts must contain finite values")
+
+    eff_h = np.asarray(effective_horizons, dtype=np.int64)
+    if eff_h.shape != (n,):
+        raise ValueError(f"effective_horizons must have shape ({n},), got {eff_h.shape}")
+    if np.any((eff_h < 0) | (eff_h > h_max)):
+        raise ValueError(f"effective_horizons must be within [0, {h_max}]")
+
+    if buffers is None:
+        buf = np.zeros(n, dtype=np.float64)
+    else:
+        buf = np.asarray(buffers, dtype=np.float64)
+        if buf.shape != (n,) or not np.all(np.isfinite(buf)):
+            raise ValueError(f"buffers must be finite with shape ({n},)")
+
+    weights = np.array([discount_gamma**h for h in range(h_max)], dtype=np.float64)
+    discounted_rate = (_blend_sequences(obs, fc, eff_h) @ weights) / weights.sum()
+    queue_rate = np.asarray(obs.queues, dtype=np.float64) / h_max
+    arriving_eq = compute_eta_weighted_arrivals(obs, h_max)
+    targets = np.maximum(
+        0.0, (queue_rate + discounted_rate + buf / h_max) / float(obs.capacity_c) - arriving_eq
+    )
+    return targets.astype(np.float64)
+
+
 def _effective_tau(transit_matrix: np.ndarray, zone: int, h_max: int) -> int:
     """Rounded mean positive travel time into ``zone``, clamped to ``[1, h_max]``."""
     col = transit_matrix[:, zone]
     pos = col[col > 0]
     tau = int(np.round(pos.mean())) if pos.size else 1
     return int(np.clip(tau, 1, h_max))
+
+
+def _build_aci(
+    obs: FleetObservation, H_max: int, alpha_target: float = 0.10, step_size: float = 0.02
+) -> list[ACINewsvendorBuffer]:
+    """One ACI buffer per zone with ``tau`` from the transit matrix."""
+    return [
+        ACINewsvendorBuffer(
+            _effective_tau(obs.transit_matrix, i, H_max),
+            alpha_target=alpha_target,
+            step_size=step_size,
+        )
+        for i in range(int(obs.num_zones))
+    ]
+
+
+def _update_aci(
+    aci: list[ACINewsvendorBuffer],
+    obs: FleetObservation,
+    forecasts: np.ndarray,
+    effective_horizons: np.ndarray,
+) -> np.ndarray:
+    """Advance every zone's ACI buffer one step; return the buffers, shape ``(N,)``."""
+    seqs = _blend_sequences(obs, forecasts, np.asarray(effective_horizons, dtype=np.int64))
+    buffers = np.empty(len(aci), dtype=np.float64)
+    for i, b in enumerate(aci):
+        d_now = float(obs.observed_demand[i])
+        # Window [t, t+tau): observed d_t, then seq for leads 1..tau-1.
+        buffers[i] = b.update(d_now, d_now + float(seqs[i, : b.tau - 1].sum()))
+    return buffers
 
 
 class HorizonStage1Planner:
@@ -136,6 +266,7 @@ class HorizonStage1Planner:
         alpha_target: float = 0.10,
         aci_step_size: float = 0.02,
         forced_horizon: int | None = None,
+        warmup_steps: int = 20,
     ) -> None:
         if not isinstance(H_max, int) or isinstance(H_max, bool) or H_max < 1:
             raise ValueError(f"H_max must be an integer >= 1, got {H_max!r}")
@@ -153,7 +284,8 @@ class HorizonStage1Planner:
         self.alpha_target = alpha_target
         self.aci_step_size = aci_step_size
         self.forced_horizon = forced_horizon
-        self._discount = self.discount_gamma ** np.arange(H_max, dtype=np.float64)
+        # Per-lead gate warm-up; full horizon is reachable from step warmup_steps + H_max.
+        self.warmup_steps = int(warmup_steps)
         self._forecaster: MultiZoneRLSForecaster | None = None
         self._gate: MultiZoneTrustGate | None = None
         self._aci: list[ACINewsvendorBuffer] = []
@@ -172,15 +304,8 @@ class HorizonStage1Planner:
     def _build(self, obs: FleetObservation) -> None:
         n = int(obs.num_zones)
         self._forecaster = MultiZoneRLSForecaster(n, h_max=self.H_max, lam=self.forgetting_factor)
-        self._gate = MultiZoneTrustGate(n, h_max=self.H_max)
-        self._aci = [
-            ACINewsvendorBuffer(
-                _effective_tau(obs.transit_matrix, i, self.H_max),
-                alpha_target=self.alpha_target,
-                step_size=self.aci_step_size,
-            )
-            for i in range(n)
-        ]
+        self._gate = MultiZoneTrustGate(n, h_max=self.H_max, warmup_steps=self.warmup_steps)
+        self._aci = _build_aci(obs, self.H_max, self.alpha_target, self.aci_step_size)
 
     def plan(self, obs: FleetObservation) -> Stage1Output:
         """Update forecasters, gate and ACI with ``obs``; emit per-zone continuous targets."""
@@ -192,48 +317,34 @@ class HorizonStage1Planner:
         steps = self._forecaster.update(obs.observed_demand)
         matured = np.stack([s.matured_forecasts for s in steps])
         states = self._gate.update(obs.observed_demand, matured)
-        arriving = obs.arriving_within(self.H_max)
-        denom = float(obs.capacity_c * self.H_max)
 
-        snapshots: list[ZoneGateSnapshot] = []
-        targets = np.empty(n, dtype=np.float64)
-        horizons = np.empty(n, dtype=np.int64)
+        forecasts = np.stack([s.forecasts for s in steps])
+        if self.forced_horizon is not None:
+            horizons = np.full(n, self.forced_horizon, dtype=np.int64)
+        else:
+            horizons = np.array([st.trusted_horizon for st in states], dtype=np.int64)
+        buffers = _update_aci(self._aci, obs, forecasts, horizons)
+        targets = compute_horizon_targets(
+            obs, forecasts, horizons, buffers, H_max=self.H_max, discount_gamma=self.discount_gamma
+        )
 
-        for i in range(n):
-            fc = steps[i].forecasts
-            st = states[i]
-            h_eff = self.forced_horizon if self.forced_horizon is not None else int(st.trusted_horizon)
-            d_now = float(obs.observed_demand[i])
-
-            seq = np.full(self.H_max, d_now, dtype=np.float64)
-            seq[:h_eff] = fc[:h_eff]
-            discounted = float(np.dot(self._discount, seq))
-
-            aci = self._aci[i]
-            # Window [t, t+tau): observed d_t, then seq for leads 1..tau-1.
-            pred_cum = d_now + float(seq[: aci.tau - 1].sum())
-            buffer = aci.update(d_now, pred_cum)
-
-            target = max(0.0, (float(obs.queues[i]) + discounted + buffer) / denom - float(arriving[i]))
-            targets[i] = target
-            horizons[i] = h_eff
-            snapshots.append(
-                ZoneGateSnapshot(
-                    zone_id=i,
-                    forecasts=fc,
-                    trusted_leads=st.trusted_leads,
-                    trusted_horizon=h_eff,
-                    window_frozen=st.window_frozen,
-                    steps_frozen=st.steps_frozen,
-                    normalized_errors=np.nan_to_num(st.normalized_errors, nan=0.0),
-                    thresholds=st.thresholds,
-                    aci_buffer=buffer,
-                    continuous_target=target,
-                )
+        snapshots = tuple(
+            ZoneGateSnapshot(
+                zone_id=i,
+                forecasts=forecasts[i],
+                trusted_leads=st.trusted_leads,
+                trusted_horizon=int(horizons[i]),
+                window_frozen=st.window_frozen,
+                steps_frozen=st.steps_frozen,
+                normalized_errors=np.nan_to_num(st.normalized_errors, nan=0.0),
+                thresholds=st.thresholds,
+                aci_buffer=float(buffers[i]),
+                continuous_target=float(targets[i]),
             )
-
+            for i, st in enumerate(states)
+        )
         return Stage1Output(
-            zone_snapshots=tuple(snapshots),
+            zone_snapshots=snapshots,
             continuous_targets=targets,
             trusted_horizons=horizons,
         )
