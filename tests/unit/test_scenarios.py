@@ -292,9 +292,13 @@ def test_oracle_recovers_and_improves_shock_fulfilment_on_validation_seeds(
             oracle_result.steps_df["requests_arrived"], baseline_result.steps_df["requests_arrived"]
         )
         np.testing.assert_array_equal(oracle_result.steps_df["mean_trusted_horizon"], 5.0)
+        recovered = oracle_result.summary["recovered"]
         recovery_steps = oracle_result.summary["recovery_steps"]
-        assert 0 <= recovery_steps <= post_shock_steps
-        recovery_count += int(recovery_steps < post_shock_steps)
+        if recovered:
+            assert 0 <= recovery_steps < post_shock_steps
+            recovery_count += 1
+        else:
+            assert np.isnan(recovery_steps)
         oracle_fulfilment = oracle_result.summary["overall_fulfilment"]
         baseline_fulfilment = baseline_result.summary["overall_fulfilment"]
         fulfilment_gains.append(oracle_fulfilment - baseline_fulfilment)

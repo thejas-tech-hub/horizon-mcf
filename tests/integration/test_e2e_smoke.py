@@ -14,6 +14,7 @@ from horizon_mcf.contracts import (
     Stage1Planner,
     ZoneGateSnapshot,
 )
+from horizon_mcf.forecasting.targets import HorizonStage1Planner
 from horizon_mcf.runner.loop import (
     HorizonMCFController,
     StubStage1Planner,
@@ -134,13 +135,23 @@ class TestEndToEndSmoke:
         assert summary["p95_latency_ms"] < 20.0
         assert isinstance(summary["git_commit"], str) and len(summary["git_commit"]) > 0
         assert summary["false_alarm_rate"] == pytest.approx(0.0)
+        assert summary["false_alarm_rate_max_zone"] == pytest.approx(0.0)
+        assert summary["any_false_alarm_episode"] == pytest.approx(0.0)
         assert math.isnan(summary["detection_delay"])
+        assert math.isnan(summary["detection_delay_first_zone"])
+        assert math.isnan(summary["aci_empirical_coverage"])
 
         if scenario == "stable":
+            assert math.isnan(summary["recovered"])
             assert math.isnan(summary["recovery_steps"])
+            assert math.isnan(summary["shocked_zones_detected_frac"])
         else:
-            assert np.isfinite(summary["recovery_steps"])
-            assert 0.0 <= summary["recovery_steps"] <= 100.0
+            assert isinstance(summary["recovered"], bool)
+            assert summary["shocked_zones_detected_frac"] == pytest.approx(0.0)
+            if summary["recovered"]:
+                assert 0.0 <= summary["recovery_steps"] <= 100.0
+            else:
+                assert math.isnan(summary["recovery_steps"])
 
     def test_deterministic_replay_same_seed(self) -> None:
         env1 = _make_env("shock", steps=200, shock_step=100, shock_zones=(0,))
@@ -167,11 +178,43 @@ class TestEndToEndSmoke:
         assert res1.summary["overall_fulfilment"] == pytest.approx(
             res2.summary["overall_fulfilment"]
         )
-        assert res1.summary["recovery_steps"] == pytest.approx(res2.summary["recovery_steps"])
+        assert res1.summary["recovered"] == res2.summary["recovered"]
+        if res1.summary["recovered"]:
+            assert res1.summary["recovery_steps"] == pytest.approx(
+                res2.summary["recovery_steps"]
+            )
+        else:
+            assert math.isnan(res1.summary["recovery_steps"])
+            assert math.isnan(res2.summary["recovery_steps"])
         assert res1.summary["jains_index"] == pytest.approx(res2.summary["jains_index"])
         assert res1.summary["queue_drift_slope"] == pytest.approx(
             res2.summary["queue_drift_slope"]
         )
+
+    def test_fixed_h_gate_diagnostics_are_nan_and_horizon_exports_aci_coverage(self) -> None:
+        env_fixed = _make_env("shock", steps=80, shock_step=40, shock_zones=(0,))
+        fixed_ctrl = HorizonMCFController(
+            HorizonStage1Planner(forced_horizon=0), MinCostFlowDispatcher()
+        )
+        fixed_res = run_episode(env_fixed, fixed_ctrl, seed=3, shock_step=40, shock_zones=[0])
+        for key in (
+            "false_alarm_rate",
+            "false_alarm_rate_max_zone",
+            "any_false_alarm_episode",
+            "detection_delay",
+            "detection_delay_first_zone",
+            "shocked_zones_detected_frac",
+        ):
+            assert math.isnan(fixed_res.summary[key]), f"Expected NaN for Fixed-H0 {key}"
+        assert 0.0 <= fixed_res.summary["aci_empirical_coverage"] <= 1.0
+
+        env_hmcf = _make_env("shock", steps=80, shock_step=40, shock_zones=(0,))
+        hmcf_ctrl = HorizonMCFController(HorizonStage1Planner(), MinCostFlowDispatcher())
+        hmcf_res = run_episode(env_hmcf, hmcf_ctrl, seed=3, shock_step=40, shock_zones=[0])
+        assert np.isfinite(hmcf_res.summary["false_alarm_rate"])
+        assert np.isfinite(hmcf_res.summary["false_alarm_rate_max_zone"])
+        assert hmcf_res.summary["any_false_alarm_episode"] in (0.0, 1.0)
+        assert 0.0 <= hmcf_res.summary["aci_empirical_coverage"] <= 1.0
 
 
 class TestMetricHelpers:
@@ -185,50 +228,73 @@ class TestMetricHelpers:
         assert compute_queue_drift_slope(queues) == pytest.approx(2.5)
         assert compute_queue_drift_slope(np.array([4.0])) == pytest.approx(0.0)
 
-    def test_recovery_steps_exact_cases(self) -> None:
-        # No shock -> NaN
-        assert math.isnan(compute_recovery_steps(np.ones(50), shock_step=None))
+    def test_recovery_steps_censored_and_exact_cases(self) -> None:
+        # No shock -> (NaN, False)
+        steps_none, rec_none = compute_recovery_steps(np.ones(50), shock_step=None)
+        assert math.isnan(steps_none) and rec_none is False
 
-        # Immediate recovery (no drop below baseline - 0.02) -> 0
-        assert compute_recovery_steps(np.full(60, 0.95), shock_step=30) == pytest.approx(0.0)
+        # Immediate recovery (no drop below baseline - 0.02) -> (0.0, True)
+        steps_imm, rec_imm = compute_recovery_steps(np.full(60, 0.95), shock_step=30)
+        assert steps_imm == pytest.approx(0.0) and rec_imm is True
 
-        # Drops for 5 steps, has a 2-step false blip, drops again for 1 step, then recovers
+        # Drops, has a 2-step false blip, drops again, then 3 consecutive steps >= baseline - 0.02
         pre = [0.95] * 30
         post = [0.60, 0.70, 0.80, 0.94, 0.94, 0.85, 0.94, 0.95, 0.96, 0.95]
-        # Indices after shock_step=30:
-        # 0:0.60, 1:0.70, 2:0.80, 3:0.94, 4:0.94 (only 2 consecutive), 5:0.85,
-        # 6:0.94, 7:0.95, 8:0.96 (3 consecutive starting at offset 6!)
-        assert compute_recovery_steps(np.array(pre + post), shock_step=30) == pytest.approx(6.0)
+        steps_rec, rec_flag = compute_recovery_steps(np.array(pre + post), shock_step=30)
+        assert steps_rec == pytest.approx(6.0) and rec_flag is True
 
-        # Never recovers -> len - shock_step
+        # Censored: never recovers before episode end -> (NaN, False), NOT len - shock_step
         unrecovered = np.array([0.95] * 25 + [0.50] * 15)
-        assert compute_recovery_steps(unrecovered, shock_step=25) == pytest.approx(15.0)
+        steps_cens, rec_cens = compute_recovery_steps(unrecovered, shock_step=25)
+        assert math.isnan(steps_cens) and rec_cens is False
 
-    def test_gate_diagnostics_false_alarm_and_detection_delay(self) -> None:
-        # 10 steps, 3 zones, H_max = 5, shock at step 5 on zone 1.
-        # Pre-shock steps 0..4 (5 steps * 3 zones = 15 zone-steps):
-        # 3 alarms in pre-shock -> false_alarm_rate = 3 / 15 = 0.2
+    def test_gate_diagnostics_warmup_per_zone_and_multi_zone_detection(self) -> None:
+        # 10 steps, 3 zones, H_max = 5, shock at step 5 on zones [1, 2].
+        # Step 0 has warmup noise on zone 0; steps 1..4 are post-warmup pre-shock (4 * 3 = 12 zone-steps):
+        #   zone 0: 1 alarm / 4 steps = 0.25
+        #   zone 1: 2 alarms / 4 steps = 0.50  (max zone)
+        #   zone 2: 0 alarms / 4 steps = 0.00
+        # Total pre-shock post-warmup alarms = 3 / 12 = 0.25.
+        # Post-shock (step >= 5):
+        #   step 6: zone 0 drops (non-shocked -> ignored)
+        #   step 7: zone 1 drops -> delay = 2
+        #   step 9: zone 2 drops -> delay = 4
+        #   mean detection_delay = 3.0, first = 2.0, detected_frac = 1.0.
         history = [
-            _make_stage1_output([5, 5, 5]),  # step 0: 0 alarms
-            _make_stage1_output([3, 5, 5]),  # step 1: 1 alarm
-            _make_stage1_output([5, 4, 2]),  # step 2: 2 alarms
-            _make_stage1_output([5, 5, 5]),  # step 3: 0 alarms
-            _make_stage1_output([5, 5, 5]),  # step 4: 0 alarms
+            _make_stage1_output([0, 0, 0]),  # step 0 (warmup -> excluded when warmup_steps=1)
+            _make_stage1_output([3, 5, 5]),  # step 1: z0 alarm
+            _make_stage1_output([5, 4, 5]),  # step 2: z1 alarm
+            _make_stage1_output([5, 4, 5]),  # step 3: z1 alarm
+            _make_stage1_output([5, 5, 5]),  # step 4: calm
             _make_stage1_output([5, 5, 5]),  # step 5 (shock): none dropped
-            _make_stage1_output([2, 5, 5]),  # step 6: non-shocked zone 0 drops (ignore)
-            _make_stage1_output([5, 1, 5]),  # step 7: shocked zone 1 drops -> delay = 2
+            _make_stage1_output([2, 5, 5]),  # step 6: non-shocked z0 drops
+            _make_stage1_output([5, 1, 5]),  # step 7: shocked z1 drops (delay=2)
             _make_stage1_output([5, 1, 5]),  # step 8
+            _make_stage1_output([5, 1, 2]),  # step 9: shocked z2 drops (delay=4)
         ]
-        diag = compute_gate_diagnostics(history, shock_step=5, shock_zones=[1])
-        assert diag["false_alarm_rate"] == pytest.approx(3.0 / 15.0)
-        assert diag["detection_delay"] == pytest.approx(2.0)
+        diag = compute_gate_diagnostics(history, shock_step=5, shock_zones=[1, 2], warmup_steps=1)
+        assert diag["false_alarm_rate"] == pytest.approx(3.0 / 12.0)
+        assert diag["false_alarm_rate_max_zone"] == pytest.approx(0.50)
+        assert diag["any_false_alarm_episode"] == pytest.approx(1.0)
+        assert diag["detection_delay"] == pytest.approx(3.0)
+        assert diag["detection_delay_first_zone"] == pytest.approx(2.0)
+        assert diag["shocked_zones_detected_frac"] == pytest.approx(1.0)
 
-        # No shock -> detection_delay is NaN, false_alarm_rate covers all 9*3=27 zone-steps (6 drops)
-        diag_stable = compute_gate_diagnostics(history, shock_step=None, shock_zones=None)
-        assert diag_stable["false_alarm_rate"] == pytest.approx(6.0 / 27.0)
+        # Partial detection: truncate before step 9 so only zone 1 of [1, 2] triggers.
+        diag_partial = compute_gate_diagnostics(
+            history[:9], shock_step=5, shock_zones=[1, 2], warmup_steps=1
+        )
+        assert diag_partial["detection_delay"] == pytest.approx(2.0)
+        assert diag_partial["detection_delay_first_zone"] == pytest.approx(2.0)
+        assert diag_partial["shocked_zones_detected_frac"] == pytest.approx(0.5)
+
+        # No shock -> detection fields NaN
+        diag_stable = compute_gate_diagnostics(history, shock_step=None, shock_zones=None, warmup_steps=1)
+        assert np.isfinite(diag_stable["false_alarm_rate"])
         assert math.isnan(diag_stable["detection_delay"])
+        assert math.isnan(diag_stable["detection_delay_first_zone"])
+        assert math.isnan(diag_stable["shocked_zones_detected_frac"])
 
-        # Empty history -> both NaN
+        # Empty history -> all NaN
         diag_empty = compute_gate_diagnostics([], shock_step=5, shock_zones=[1])
-        assert math.isnan(diag_empty["false_alarm_rate"])
-        assert math.isnan(diag_empty["detection_delay"])
+        assert all(math.isnan(v) for v in diag_empty.values())
