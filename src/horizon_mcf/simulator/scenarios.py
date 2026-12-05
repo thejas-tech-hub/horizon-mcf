@@ -16,7 +16,6 @@ from horizon_mcf.contracts import (
     Stage1Planner,
     ZoneGateSnapshot,
 )
-from horizon_mcf.forecasting.ablations import compute_horizon_targets
 from horizon_mcf.runner.loop import HorizonMCFController
 from horizon_mcf.simulator.env import FleetEnv
 
@@ -71,6 +70,7 @@ class ScenarioSpec:
     shock_zones: tuple[int, ...]
     phases: tuple[PhaseWindow, ...]
     _rates: NDArray[np.float64] = field(repr=False)
+    transit_delay_probability: float = 0.0
     base_rates: NDArray[np.float64] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -82,6 +82,8 @@ class ScenarioSpec:
             raise ValueError("total_vehicles must be an integer from 40 to 60")
         if not np.isfinite(self.capacity_c) or self.capacity_c <= 0.0:
             raise ValueError("capacity_c must be finite and positive")
+        if not 0.0 <= self.transit_delay_probability <= 1.0:
+            raise ValueError("transit_delay_probability must be between 0 and 1")
         if not _is_step(self.steps) or self.steps < 1:
             raise ValueError("steps must be a positive integer")
 
@@ -169,6 +171,7 @@ class _ScenarioEnv(FleetEnv):
             capacity_c=spec.capacity_c,
             max_cycles=spec.steps,
             demand_generator=_ScheduledPoissonDemand(spec._rates),
+            transit_delay_probability=spec.transit_delay_probability,
         )
         self._scenario_spec = spec
 
@@ -180,6 +183,7 @@ def _build_scenario(
     base_utilization: float = 0.60,
     drift_knots: tuple[tuple[int, float], ...] = (),
     shocks: tuple[tuple[int, int, tuple[int, ...]], ...] = (),
+    transit_delay_probability: float = 0.0,
 ) -> ScenarioSpec:
     num_zones, total_vehicles, capacity_c = 8, 56, 1.0
     phases = tuple(PhaseWindow(*bounds) for bounds in phase_bounds)
@@ -207,6 +211,7 @@ def _build_scenario(
         shock_zones=shocks[0][2] if shocks else (),
         phases=phases,
         _rates=rates,
+        transit_delay_probability=transit_delay_probability,
     )
 
 
@@ -218,7 +223,8 @@ def get_benchmark_scenarios() -> dict[str, ScenarioSpec]:
     The 19% citywide margin helps absorb trips and Poisson bursts.
     Drift transfers up to 30% of each zone's base rate between equal groups.
     The long run starts at 55% to keep shocks in the receiving group below
-    the citywide ceiling in both directions of drift.
+    the citywide ceiling in both directions of drift. In shock-in-drift and
+    long-run episodes, each relocation batch has a 15% chance of one extra step.
     """
     return {
         "stable": _build_scenario("stable", (("calm", 0, 300),)),
@@ -242,6 +248,7 @@ def get_benchmark_scenarios() -> dict[str, ScenarioSpec]:
             ),
             drift_knots=((100, 0.0), (999, 0.30)),
             shocks=((500, 560, (0,)),),
+            transit_delay_probability=0.15,
         ),
         "false_alarm": _build_scenario(
             "false_alarm",
@@ -268,6 +275,7 @@ def get_benchmark_scenarios() -> dict[str, ScenarioSpec]:
             base_utilization=0.55,
             drift_knots=((500, 0.0), (1_400, 0.30), (2_300, 0.30), (3_700, -0.30)),
             shocks=((1_400, 1_600, (4,)), (3_700, 3_900, (0,))),
+            transit_delay_probability=0.15,
         ),
     }
 
@@ -286,7 +294,7 @@ def verify_scenario_solvability(spec: ScenarioSpec) -> dict[str, float]:
 
 
 class ClairvoyantOraclePlanner(Stage1Planner):
-    """Provide perfect future means to the Stage 1C target equation.
+    """Use perfect future means and time-weighted arrival capacity.
 
     This unachievable forecasting reference gives the same Stage 2 MCF an
     informational upper bound. The oracle has the Poisson means for all leads.
@@ -294,28 +302,46 @@ class ClairvoyantOraclePlanner(Stage1Planner):
     fixed dispatch policy mean other policies can outperform it on a rollout.
     """
 
-    def __init__(self, spec: ScenarioSpec, H_max: int = 5) -> None:
+    def __init__(
+        self, spec: ScenarioSpec, H_max: int = 5, *, discount_gamma: float = 0.95
+    ) -> None:
         if not _is_step(H_max) or H_max < 1:
             raise ValueError("H_max must be a positive integer")
+        if not 0.0 < discount_gamma <= 1.0:
+            raise ValueError("discount_gamma must be in (0, 1]")
         self.spec = spec
         self.H_max = H_max
+        weights = discount_gamma ** np.arange(H_max, dtype=np.float64)
+        self._discount_weights = weights / weights.sum()
 
     def reset(self) -> None:
         """The oracle uses the current step and has no state to reset."""
 
     def plan(self, obs: FleetObservation) -> Stage1Output:
-        """Trust every lead and use a zero ACI buffer with the shared equation."""
-        forecasts = self.spec.true_future_rates(obs.step, self.H_max)
-        trusted_horizons = np.full(obs.num_zones, self.H_max, dtype=np.int64)
-        targets = compute_horizon_targets(obs, forecasts, trusted_horizons, H_max=self.H_max)
-        trusted_leads = np.ones(self.H_max, dtype=np.bool_)
-        zeros = np.zeros(self.H_max, dtype=np.float64)
+        """Trust every lead and credit arrivals for the part of the horizon they can serve."""
+        if obs.num_zones != self.spec.num_zones:
+            raise ValueError("Oracle scenario and observation must have the same number of zones")
+
+        horizon = self.H_max
+        forecasts = self.spec.true_future_rates(obs.step, horizon)
+        discounted_rate = forecasts @ self._discount_weights
+        arriving_eq = np.zeros(obs.num_zones, dtype=np.float64)
+        for batch in obs.in_transit:
+            if 1 <= batch.eta <= horizon:
+                arriving_eq[batch.dest] += batch.count * ((horizon - batch.eta + 1) / horizon)
+        targets = np.maximum(
+            0.0, (obs.queues / horizon + discounted_rate) / obs.capacity_c - arriving_eq
+        )
+
+        trusted_horizons = np.full(obs.num_zones, horizon, dtype=np.int64)
+        trusted_leads = np.ones(horizon, dtype=np.bool_)
+        zeros = np.zeros(horizon, dtype=np.float64)
         snapshots = tuple(
             ZoneGateSnapshot(
                 zone_id=zone,
                 forecasts=forecasts[zone],
                 trusted_leads=trusted_leads,
-                trusted_horizon=self.H_max,
+                trusted_horizon=horizon,
                 window_frozen=False,
                 steps_frozen=0,
                 normalized_errors=zeros,

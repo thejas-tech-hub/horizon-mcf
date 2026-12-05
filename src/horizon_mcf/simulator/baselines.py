@@ -7,9 +7,10 @@ from heapq import heapify, heapreplace
 import numpy as np
 
 from horizon_mcf.allocator.fairness import compute_fair_integer_targets
+from horizon_mcf.allocator.mcf import MinCostFlowDispatcher
 from horizon_mcf.contracts import BaseAllocator, DispatchAction, FleetObservation
 
-__all__ = ["ProportionalGreedyAllocator", "MaxMinFairShareAllocator"]
+__all__ = ["ProportionalGreedyAllocator", "ProportionalMCFAllocator", "MaxMinFairShareAllocator"]
 
 
 class ProportionalGreedyAllocator(BaseAllocator):
@@ -34,6 +35,20 @@ class ProportionalGreedyAllocator(BaseAllocator):
 
         targets = compute_fair_integer_targets(obs, load, epsilon=0.0)
         return _greedy_dispatch(obs, targets)
+
+
+class ProportionalMCFAllocator(BaseAllocator):
+    """Route the same proportional workload targets with the Stage 2 optimizer."""
+
+    def __init__(self) -> None:
+        self._dispatcher = MinCostFlowDispatcher(epsilon=0.0)
+
+    def reset(self) -> None:
+        """Start an episode with no policy state to reset."""
+
+    def act(self, obs: FleetObservation) -> DispatchAction:
+        load = obs.queues + obs.observed_demand
+        return self._dispatcher.dispatch(obs, load)
 
 
 class MaxMinFairShareAllocator(BaseAllocator):

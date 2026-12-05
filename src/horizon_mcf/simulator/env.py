@@ -53,10 +53,11 @@ class FleetEnv(ParallelEnv[str, ZoneObservation, np.ndarray]):
 
     ``observation`` is the current decision snapshot. Both stepping methods
     apply actions to it and expose the next snapshot, including at the time
-    limit. Rewards are requests served locally. Infos are for evaluation and
-    contain the returned fleet state and, after an action, the completed step's
-    metrics. Each observation's ``arrivals_by_eta`` starts with ETA 1.
-    Reset spreads the initial idle fleet as evenly as possible across zones.
+    limit. Rewards are requests served locally. Agent infos report the
+    observation step and, after an action, aggregate metrics for the completed
+    step. Trusted evaluators can read the full snapshot via ``current_state``.
+    Each observation's ``arrivals_by_eta`` starts with ETA 1. Reset spreads the
+    initial idle fleet as evenly as possible across zones.
     """
 
     metadata = {"name": "horizon_mcf_fleet_v0", "render_modes": [], "is_parallelizable": True}
@@ -143,6 +144,13 @@ class FleetEnv(ParallelEnv[str, ZoneObservation, np.ndarray]):
             raise RuntimeError("Reset the environment before requesting an observation")
         return self._current_state.to_observation()
 
+    @property
+    def current_state(self) -> FleetState:
+        """Return the full snapshot, including true demand, for trusted evaluation."""
+        if self._current_state is None:
+            raise RuntimeError("Reset the environment before requesting the current state")
+        return self._current_state
+
     def observation_space(self, agent: str) -> spaces.Dict:
         return self.observation_spaces[agent]
 
@@ -170,10 +178,10 @@ class FleetEnv(ParallelEnv[str, ZoneObservation, np.ndarray]):
         per_zone, remainder = divmod(self.total_vehicles, self.num_zones)
         idle_vehicles = np.full(self.num_zones, per_zone, dtype=np.int64)
         idle_vehicles[:remainder] += 1
-        state = self._begin_step(0, idle_vehicles, np.zeros(self.num_zones), ())
+        obs = self._begin_step(0, idle_vehicles, np.zeros(self.num_zones), ()).to_observation()
         self.agents = self.possible_agents.copy()
-        return self._zone_observations(state.to_observation()), {
-            agent: {"fleet_state": state} for agent in self.agents
+        return self._zone_observations(obs), {
+            agent: {"step": obs.step} for agent in self.agents
         }
 
     def step(
@@ -198,12 +206,13 @@ class FleetEnv(ParallelEnv[str, ZoneObservation, np.ndarray]):
         if any(not np.issubdtype(row.dtype, np.integer) for row in rows):
             raise ValueError("Dispatch rows must have integer dtype")
         state, metrics, served = self._advance(DispatchAction(np.stack(rows, dtype=np.int64)))
+        obs = state.to_observation()
         return (
-            self._zone_observations(state.to_observation()),
+            self._zone_observations(obs),
             {agent: float(served[zone]) for zone, agent in enumerate(agents)},
             dict.fromkeys(agents, False),
             dict.fromkeys(agents, not self.agents),
-            {agent: {"fleet_state": state, "step_metrics": metrics} for agent in agents},
+            {agent: {"step": obs.step, "step_metrics": metrics} for agent in agents},
         )
 
     def step_dispatch(self, action: DispatchAction) -> tuple[FleetState, StepMetrics]:

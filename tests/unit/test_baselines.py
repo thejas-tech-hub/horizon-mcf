@@ -9,12 +9,20 @@ import pytest
 
 from horizon_mcf.contracts import BaseAllocator, FleetObservation, TransitBatch
 from horizon_mcf.runner.loop import run_episode
-from horizon_mcf.simulator.baselines import MaxMinFairShareAllocator, ProportionalGreedyAllocator
+from horizon_mcf.simulator.baselines import (
+    MaxMinFairShareAllocator,
+    ProportionalGreedyAllocator,
+    ProportionalMCFAllocator,
+)
 from horizon_mcf.simulator.demand import PoissonDemandGenerator
 from horizon_mcf.simulator.env import FleetEnv
 
 
-@pytest.fixture(params=[ProportionalGreedyAllocator, MaxMinFairShareAllocator])
+_PROPORTIONAL_ALLOCATORS = (ProportionalGreedyAllocator, ProportionalMCFAllocator)
+_GREEDY_ALLOCATORS = (ProportionalGreedyAllocator, MaxMinFairShareAllocator)
+
+
+@pytest.fixture(params=[*_GREEDY_ALLOCATORS, ProportionalMCFAllocator])
 def allocator(request: pytest.FixtureRequest) -> BaseAllocator:
     return request.param()
 
@@ -45,12 +53,14 @@ def _observation(
     return obs
 
 
-def test_proportional_targets_use_backlog_and_observed_demand() -> None:
+@pytest.mark.parametrize("allocator", _PROPORTIONAL_ALLOCATORS, indirect=True)
+def test_proportional_targets_use_backlog_and_observed_demand(allocator: BaseAllocator) -> None:
     obs = _observation([6, 2, 2], demand=[1, 3, 1], queues=[1, 2, 2])
-    action = ProportionalGreedyAllocator().act(obs)
+    action = allocator.act(obs)
     np.testing.assert_array_equal(action.flows.sum(axis=0), [2, 5, 3])
 
 
+@pytest.mark.parametrize("allocator", _PROPORTIONAL_ALLOCATORS, indirect=True)
 @pytest.mark.parametrize(
     ("fleet", "demand", "expected"),
     [
@@ -60,9 +70,11 @@ def test_proportional_targets_use_backlog_and_observed_demand() -> None:
         (4, [0, 1e-9, 1e9], [0, 0, 4]),
     ],
 )
-def test_proportional_rounding(fleet: int, demand: list[float], expected: list[int]) -> None:
+def test_proportional_rounding(
+    allocator: BaseAllocator, fleet: int, demand: list[float], expected: list[int]
+) -> None:
     obs = _observation([fleet, 0, 0], demand=demand)
-    action = ProportionalGreedyAllocator().act(obs)
+    action = allocator.act(obs)
     np.testing.assert_array_equal(action.flows.sum(axis=0), expected)
 
 
@@ -138,6 +150,7 @@ def test_water_filling_matches_exhaustive_integer_optimum(
     assert worst_ratio(action.flows.sum(axis=0)) == pytest.approx(optimum)
 
 
+@pytest.mark.parametrize("allocator", _GREEDY_ALLOCATORS, indirect=True)
 def test_dispatch_prefers_shortest_route_and_retains_local_vehicles(
     allocator: BaseAllocator,
 ) -> None:
@@ -153,6 +166,7 @@ def test_dispatch_prefers_shortest_route_and_retains_local_vehicles(
     action.validate_against(obs)
 
 
+@pytest.mark.parametrize("allocator", _GREEDY_ALLOCATORS, indirect=True)
 def test_equal_cost_routes_are_deterministic_across_resets(allocator: BaseAllocator) -> None:
     assert isinstance(allocator, BaseAllocator)
     obs = _observation([2, 2, 0, 1], demand=[0, 0, 3, 2])
@@ -160,6 +174,23 @@ def test_equal_cost_routes_are_deterministic_across_resets(allocator: BaseAlloca
     for _ in range(3):
         allocator.reset()
         np.testing.assert_array_equal(allocator.act(obs).flows, expected)
+
+
+def test_proportional_mcf_reduces_travel_cost_with_identical_targets() -> None:
+    obs = _observation(
+        [1, 1, 0, 0],
+        demand=[0, 0, 1, 1],
+        transit=[[0, 3, 1, 2], [4, 0, 2, 4], [3, 1, 0, 1], [2, 1, 2, 0]],
+    )
+    allocator = ProportionalMCFAllocator()
+    assert isinstance(allocator, BaseAllocator)
+    greedy = ProportionalGreedyAllocator().act(obs)
+    mcf = allocator.act(obs)
+    mcf.validate_against(obs)
+    np.testing.assert_array_equal(mcf.flows.sum(axis=0), greedy.flows.sum(axis=0))
+    # Greedy takes the 1-step trip first and leaves a 4-step trip for the other vehicle.
+    assert int((greedy.flows * obs.transit_matrix).sum()) == 5
+    assert int((mcf.flows * obs.transit_matrix).sum()) == 4
 
 
 def test_zero_demand_keeps_vehicles_at_their_origins(allocator: BaseAllocator) -> None:
