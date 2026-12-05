@@ -234,9 +234,10 @@ def test_oracle_uses_future_means_and_exact_stage1c_target(
     expected[0, 1:] *= 5.0  # The first lead is step 149, then the shock starts at 150.
     np.testing.assert_array_equal(fc, expected)
     incoming = np.zeros(spec.num_zones)
-    incoming[1] = 5
-    discounted_demand = expected @ np.array([1.0, 0.95, 0.95**2])
-    target = np.maximum(0.0, (obs.queues + discounted_demand) / (obs.capacity_c * 3) - incoming)
+    incoming[1] = 5 * (3 - 2 + 1) / 3  # ETA-weighted credit; the ETA-4 batch is beyond H_max=3
+    weights = np.array([1.0, 0.95, 0.95**2])
+    discounted_rate = expected @ weights / weights.sum()
+    target = np.maximum(0.0, (obs.queues / 3 + discounted_rate) / obs.capacity_c - incoming)
     np.testing.assert_allclose(plan.continuous_targets, target)
     assert plan.continuous_targets[1] == 0.0
     np.testing.assert_array_equal(plan.trusted_horizons, 3)

@@ -7,7 +7,12 @@ import pytest
 
 from horizon_mcf.allocator.mcf import MinCostFlowDispatcher
 from horizon_mcf.contracts import FleetObservation, Stage1Planner, TransitBatch
-from horizon_mcf.forecasting.targets import ACINewsvendorBuffer, HorizonStage1Planner
+from horizon_mcf.forecasting.targets import (
+    ACINewsvendorBuffer,
+    HorizonStage1Planner,
+    compute_eta_weighted_arrivals,
+    compute_horizon_targets,
+)
 from horizon_mcf.runner.loop import HorizonMCFController, run_episode
 from horizon_mcf.simulator.demand import PoissonDemandGenerator
 from horizon_mcf.simulator.env import FleetEnv
@@ -80,7 +85,7 @@ def test_forced_horizon_sequence(forced: int) -> None:
         seq = np.full(H, obs.observed_demand[i]) if forced == 0 else s.forecasts
         if forced == 0:
             assert not np.allclose(s.forecasts, obs.observed_demand[i])  # RLS would differ
-        expected = max(0.0, (1.0 + float(gamma @ seq) + s.aci_buffer) / (2.0 * H))
+        expected = max(0.0, (1.0 / H + float(gamma @ seq) / gamma.sum() + s.aci_buffer / H) / 2.0)
         assert s.continuous_target == pytest.approx(expected)
 
 
@@ -95,7 +100,7 @@ def test_arriving_vehicles_reduce_and_clamp_target() -> None:
     base = base_p.plan(_obs(10.0)).continuous_targets
     some = (TransitBatch(origin=0, dest=1, count=2, eta=3),)
     reduced = arr_p.plan(_obs(10.0, in_transit=some)).continuous_targets
-    assert reduced[1] == pytest.approx(base[1] - 2.0)
+    assert reduced[1] == pytest.approx(base[1] - 2.0 * 0.6)  # ETA 3 of H=5 -> credit 0.6
     assert reduced[0] == pytest.approx(base[0])
     huge = (TransitBatch(origin=0, dest=1, count=10, eta=1),)
     assert big_p.plan(_obs(10.0, in_transit=huge)).continuous_targets[1] == 0.0
@@ -103,6 +108,46 @@ def test_arriving_vehicles_reduce_and_clamp_target() -> None:
     late = (TransitBatch(origin=0, dest=1, count=2, eta=H + 1),)
     far = HorizonStage1Planner(forced_horizon=0).plan(_obs(10.0, in_transit=late))
     assert far.continuous_targets[1] == pytest.approx(base[1])
+
+
+@pytest.mark.parametrize(("eta", "credit"), [(1, 1.0), (2, 0.8), (3, 0.6), (4, 0.4), (5, 0.2), (6, 0.0)])
+def test_eta_weighted_arrival_credit(eta: int, credit: float) -> None:
+    obs = _obs(10.0, in_transit=(TransitBatch(origin=0, dest=1, count=3, eta=eta),))
+    arr = compute_eta_weighted_arrivals(obs, H)
+    assert arr.dtype == np.float64
+    np.testing.assert_allclose(arr, [0.0, 3.0 * credit, 0.0], rtol=0, atol=1e-12)
+
+
+def test_eta_weighted_arrivals_sum_batches() -> None:
+    batches = tuple(TransitBatch(origin=0, dest=1, count=1, eta=e) for e in range(1, 7))
+    arr = compute_eta_weighted_arrivals(_obs(10.0, in_transit=batches), H)
+    assert arr[1] == pytest.approx(1.0 + 0.8 + 0.6 + 0.4 + 0.2, abs=1e-12)
+    with pytest.raises(ValueError):
+        compute_eta_weighted_arrivals(_obs(10.0), 0)
+
+
+@pytest.mark.parametrize("gamma", [1.0, 0.95, 0.5, 0.01])
+@pytest.mark.parametrize("mu", [0.0, 3.7, 25.0])
+def test_stationary_calibration_target_is_mu_over_c(gamma: float, mu: float) -> None:
+    capacity = 2.0
+    obs = _obs(mu, queue=0.0, capacity=capacity)
+    targets = compute_horizon_targets(
+        obs,
+        np.full((N, H), mu),
+        np.array([0, 3, 5], dtype=np.int64),  # forecast, fallback and blended paths
+        buffers=np.zeros(N),
+        H_max=H,
+        discount_gamma=gamma,
+    )
+    np.testing.assert_allclose(targets, mu / capacity, rtol=0, atol=1e-12)
+
+
+def test_planner_cold_start_horizon_zero_and_warmup_exposed() -> None:
+    p = HorizonStage1Planner(warmup_steps=7)
+    assert p.warmup_steps == 7
+    horizons = [p.plan(_obs(10.0)).trusted_horizons for _ in range(7 + H + 3)]
+    np.testing.assert_array_equal(horizons[0], 0)
+    np.testing.assert_array_equal(horizons[-1], H)
 
 
 def test_aci_warmup_is_zero_and_buffer_nonnegative() -> None:
