@@ -1,10 +1,11 @@
-"""Cached Q&A Finals benchmark evidence loader (4 clean datasets, zero raw dumps).
+"""Cached Q&A Finals benchmark evidence loader (locked 30-seed + stress analysis).
 
 Dynamically loads and aggregates locked CSV outputs from ``experiments/results/``:
 1. Shock Queue Control (``finals_test_30seed``)
 2. Shock Recovery & 5,000-Step False Alarms (``finals_test_30seed`` + ``finals_long_run_30seed``)
 3. Real-Time Scalability ``N = 8..100`` (``scalability/scalability_results.csv``)
-4. Calibration & Scientific Honesty (``finals_test_30seed`` + ``finals_long_run_30seed``)
+4. Supplementary Adversarial Stress ``Seeds 2000..2014`` (``stress_analysis/stress_results.csv``)
+5. Calibration & Scientific Honesty (``finals_test_30seed`` + ``finals_long_run_30seed``)
 
 Gracefully degrades when result directories are absent in minimal checkouts.
 """
@@ -35,6 +36,7 @@ _SHORT_NAMES: dict[str, str] = {
     "ProportionalGreedy": "PropGreedy",
     "MaxMinFairShare": "MaxMin",
     "CUSUMReset": "CUSUM",
+    "FastRLS": "FastRLS",
     "Fixed-H0": "Fixed-H0",
     "Fixed-H5": "Fixed-H5",
 }
@@ -254,6 +256,115 @@ def _build_scalability(scal_df: pd.DataFrame | None) -> dict[str, Any]:
     }
 
 
+def _build_stress_analysis(stress_df: pd.DataFrame | None) -> dict[str, Any]:
+    required = {
+        "scenario",
+        "controller",
+        "seed",
+        "post_shock_fulfilment",
+        "overall_fulfilment",
+        "queue_drift_slope",
+    }
+    if stress_df is None or not required <= set(stress_df.columns):
+        return {
+            "available": False,
+            "seed_range": "2000–2014",
+            "n_seeds": 0,
+            "invariant_violations": 0,
+            "stale_h0_within_10_steps": 0,
+            "regimes": {},
+        }
+
+    df = stress_df.copy()
+    df["_post_fulf"] = pd.to_numeric(df["post_shock_fulfilment"], errors="coerce") * 100.0
+    df["_all_fulf"] = pd.to_numeric(df["overall_fulfilment"], errors="coerce") * 100.0
+    df["_slope"] = pd.to_numeric(df["queue_drift_slope"], errors="coerce")
+    inv_viol = (
+        int(pd.to_numeric(df["invariant_violations"], errors="coerce").fillna(0).sum())
+        if "invariant_violations" in df.columns
+        else 0
+    )
+
+    stale_hm = df.loc[
+        (df["scenario"] == "stale_forecaster_shock") & (df["controller"] == "HORIZON-MCF")
+    ]
+    stale_h0_count = 0
+    if not stale_hm.empty and "first_shocked_zone_h0_delay" in stale_hm.columns:
+        delays = pd.to_numeric(stale_hm["first_shocked_zone_h0_delay"], errors="coerce").dropna()
+        stale_h0_count = int((delays <= 10.0).sum())
+
+    regime_specs = (
+        (
+            "tight_spatial_inversion",
+            "Tight Spatial Inversion",
+            "48 vans · 15% delay · 3× spatial swap",
+            (
+                "HORIZON-MCF",
+                "Fixed-H5",
+                "CUSUMReset",
+                "ProportionalMCF",
+                "ProportionalGreedy",
+                "Fixed-H0",
+            ),
+        ),
+        (
+            "stale_forecaster_shock",
+            "Stale Forecaster Shock",
+            "Frozen pre-shock RLS · H→0 gate fallback",
+            ("HORIZON-MCF", "Fixed-H5", "ProportionalMCF", "Fixed-H0"),
+        ),
+    )
+
+    regimes: dict[str, Any] = {}
+    max_seeds = 0
+    for scen_key, label, subtitle, ctrl_order in regime_specs:
+        sub = df.loc[df["scenario"] == scen_key]
+        if sub.empty:
+            continue
+        bars: list[dict[str, Any]] = []
+        for ctrl in ctrl_order:
+            c_sub = sub.loc[sub["controller"] == ctrl]
+            pf_arr = c_sub["_post_fulf"].dropna().to_numpy(dtype=np.float64)
+            if pf_arr.size == 0:
+                continue
+            af_arr = c_sub["_all_fulf"].dropna().to_numpy(dtype=np.float64)
+            sl_arr = c_sub["_slope"].dropna().to_numpy(dtype=np.float64)
+            pf_m, pf_ci = _mean_and_ci95(pf_arr)
+            af_m, af_ci = _mean_and_ci95(af_arr)
+            sl_m, sl_ci = _mean_and_ci95(sl_arr)
+            n_s = int(pf_arr.size)
+            max_seeds = max(max_seeds, n_s)
+            bars.append(
+                {
+                    "controller": ctrl,
+                    "label": _SHORT_NAMES.get(ctrl, ctrl),
+                    "post_shock_fulfilment_pct": round(pf_m, 2),
+                    "post_shock_ci95_pct": round(pf_ci, 2),
+                    "overall_fulfilment_pct": round(af_m, 2),
+                    "overall_ci95_pct": round(af_ci, 2),
+                    "queue_slope_mean": round(sl_m, 4),
+                    "queue_slope_ci95": round(sl_ci, 4),
+                    "n_seeds": n_s,
+                }
+            )
+        if bars:
+            regimes[scen_key] = {
+                "scenario": scen_key,
+                "label": label,
+                "subtitle": subtitle,
+                "bars": bars,
+            }
+
+    return {
+        "available": bool(regimes),
+        "seed_range": "2000–2014",
+        "n_seeds": max_seeds,
+        "invariant_violations": inv_viol,
+        "stale_h0_within_10_steps": stale_h0_count,
+        "regimes": regimes,
+    }
+
+
 def _build_calibration_and_honesty(
     combined_ep: pd.DataFrame | None,
     combined_cc: pd.DataFrame | None,
@@ -370,10 +481,14 @@ def _build_headlines(
             total_pairs += n_p
             total_wins += int(round(float(st_all["win_rate"]) * n_p))
 
+        win_pct = (100.0 * total_wins / total_pairs) if total_pairs > 0 else 0.0
         win_pill = {
             "accent": "cyan",
-            "title": f"100% Win Rate vs Greedy ({perfect}/{len(std_scenarios)}) · p = {p_str}",
-            "sub": f"{total_wins}/{total_pairs} held-out seed wins across all {len(dict.fromkeys(src['scenario'].tolist()))} regimes",
+            "title": f"{total_wins}/{total_pairs} Seed Wins ({win_pct:.1f}%)",
+            "sub": (
+                f"30/30 on {perfect}/{len(std_scenarios)} standard regimes vs. Greedy · "
+                f"unadjusted Wilcoxon p = {p_str}"
+            ),
         }
     else:
         win_pill = {
@@ -461,22 +576,29 @@ def load_finals_evidence(
     combined_cc = pd.concat(cc_frames, ignore_index=True) if cc_frames else None
 
     scal_df = _read_csv_safe(root / "scalability" / "scalability_results.csv")
+    stress_df = _read_csv_safe(root / "stress_analysis" / "stress_results.csv")
 
     shock_queue = _build_shock_queue_control(test_ep)
     recovery_fa = _build_recovery_and_false_alarms(test_ep, long_ep)
     scalability = _build_scalability(scal_df)
+    stress_analysis = _build_stress_analysis(stress_df)
     calibration = _build_calibration_and_honesty(combined_ep, combined_cc)
     headlines = _build_headlines(test_ep, combined_ep, shock_queue, scalability, calibration)
 
     payload: dict[str, Any] = {
         "available": any(
-            d["available"] for d in (shock_queue, recovery_fa, scalability, calibration)
+            d["available"]
+            for d in (shock_queue, recovery_fa, scalability, stress_analysis, calibration)
         ),
         "core_commit": "52d3ff1",
+        "reproducibility_note": (
+            "Validation: 0–9 · Held-Out Test: 1000–1029 · Stress: 2000–2014 · Core Frozen @ 52d3ff1"
+        ),
         "headlines": headlines,
         "shock_queue_control": shock_queue,
         "recovery_and_false_alarms": recovery_fa,
         "scalability": scalability,
+        "stress_analysis": stress_analysis,
         "calibration_and_honesty": calibration,
     }
     _CACHE[cache_key] = payload

@@ -41,7 +41,10 @@ __all__ = [
 
 SCENARIO_CHOICES = ("shock", "shock_in_drift", "drift", "false_alarm", "stable")
 _MAX_ETA = 4
-_DEFAULT_FREEZE_TIMEOUT = ZoneTrustGate().freeze_timeout
+_DEFAULT_GATES = ZoneTrustGate()
+_DEFAULT_FREEZE_TIMEOUT = _DEFAULT_GATES.freeze_timeout
+_DEFAULT_RECOVERY_STEPS = _DEFAULT_GATES.recovery_steps
+_DEFAULT_TRIP_FACTOR = _DEFAULT_GATES.instant_trip_factor
 
 # Same controller constructions as scripts/run_benchmarks.py.
 BASELINE_CHOICES: dict[str, Callable[[], BaseAllocator]] = {
@@ -94,6 +97,14 @@ def _vans(count: int) -> str:
     return "1 van" if n == 1 else f"{n} vans"
 
 
+def _fleet_load_tone(pct: float) -> str:
+    if pct < 75.0:
+        return "emerald"
+    if pct <= 95.0:
+        return "amber"
+    return "crimson"
+
+
 def _format_zone_ranges(zone_ids: list[int]) -> str:
     if not zone_ids:
         return "no zones"
@@ -122,18 +133,28 @@ class ShockEvent:
 
 @dataclass
 class ShockOverlay:
-    """Multiplicative rate overlay shared by both paired demand generators."""
+    """Multiplicative rate overlay shared by both paired demand generators.
+
+    Persistent shocks on the same zone cap/replace via ``max`` rather than
+    multiplying together, preventing accidental ``5x * 5x = 25x`` runaway loads
+    from repeated button clicks.
+    """
 
     events: list[ShockEvent] = field(default_factory=list)
 
-    def multipliers(self, step: int, num_zones: int) -> np.ndarray:
-        mult = np.ones(num_zones, dtype=np.float64)
+    def split_multipliers(self, step: int, num_zones: int) -> tuple[np.ndarray, np.ndarray]:
+        persistent = np.ones(num_zones, dtype=np.float64)
+        spike = np.ones(num_zones, dtype=np.float64)
         for ev in self.events:
-            if (ev.kind == "persistent" and step >= ev.start_step) or (
-                ev.kind == "spike" and step == ev.start_step
-            ):
-                mult[ev.zone] *= ev.factor
-        return mult
+            if ev.kind == "persistent" and step >= ev.start_step:
+                persistent[ev.zone] = max(persistent[ev.zone], ev.factor)
+            elif ev.kind == "spike" and step == ev.start_step:
+                spike[ev.zone] = max(spike[ev.zone], ev.factor)
+        return persistent, spike
+
+    def multipliers(self, step: int, num_zones: int) -> np.ndarray:
+        persistent, spike = self.split_multipliers(step, num_zones)
+        return persistent * spike
 
 
 class _OverlayScheduledDemand:
@@ -141,6 +162,8 @@ class _OverlayScheduledDemand:
 
     Mirrors its RNG streams and 0.25 observation noise exactly; only the rates
     are multiplied by the overlay, so with no events the draws are identical.
+    When a zone already has a scheduled 5x scenario shock active at ``step``,
+    persistent manual shocks cap against that 5x jump instead of stacking to 25x.
     """
 
     def __init__(self, spec: ScenarioSpec, overlay: ShockOverlay) -> None:
@@ -149,8 +172,16 @@ class _OverlayScheduledDemand:
 
     def rates(self, step: int) -> np.ndarray:
         table = self._spec._rates  # read-only rate schedule shared with the oracle
-        base = table[:, min(step, table.shape[1] - 1)]
-        return base * self._overlay.multipliers(step, base.size)
+        base = table[:, min(step, table.shape[1] - 1)].copy()
+        persistent, spike = self._overlay.split_multipliers(step, base.size)
+        # Drift alone never exceeds 1.3x base_rates; >2.0x indicates an active 5x scenario shock.
+        already_shocked = base > (2.0 * self._spec.base_rates)
+        eff_persistent = np.where(
+            already_shocked & (persistent > 1.0),
+            np.maximum(1.0, persistent / 5.0),
+            persistent,
+        )
+        return base * eff_persistent * spike
 
     def reset(self, seed: int) -> None:
         self._rng = np.random.default_rng(seed)
@@ -319,6 +350,22 @@ class LiveDemoSession:
         return int(_DEFAULT_FREEZE_TIMEOUT)
 
     @property
+    def _recovery_steps(self) -> int:
+        gate = getattr(self.controllers["horizon"].stage1, "_gate", None)
+        zones = getattr(gate, "zones", None)
+        if zones:
+            return int(zones[0].recovery_steps)
+        return int(_DEFAULT_RECOVERY_STEPS)
+
+    @property
+    def _instant_trip_factor(self) -> float:
+        gate = getattr(self.controllers["horizon"].stage1, "_gate", None)
+        zones = getattr(gate, "zones", None)
+        if zones:
+            return float(zones[0].instant_trip_factor)
+        return float(_DEFAULT_TRIP_FACTOR)
+
+    @property
     def current_step(self) -> int:
         """Step of the next decision (equals count of executed steps)."""
         return int(self.envs["horizon"].observation.step)
@@ -346,12 +393,25 @@ class LiveDemoSession:
 
     # ------------------------------------------------------------- injection
     def _inject(self, kind: str, zone: int, factor: float) -> ShockEvent:
-        if not 0 <= int(zone) < self.num_zones:
+        z = int(zone)
+        if not 0 <= z < self.num_zones:
             raise ValueError(f"zone must be in [0, {self.num_zones}), got {zone!r}")
         if not np.isfinite(factor) or factor <= 0.0:
             raise ValueError(f"factor must be finite and > 0, got {factor!r}")
+        f_val = float(factor)
+        next_step = self.current_step + 1
+        # Deduplicate redundant persistent shocks on a zone already shocked at >= factor.
+        if kind == "persistent":
+            for existing in reversed(self.overlay.events):
+                if (
+                    existing.kind == "persistent"
+                    and existing.zone == z
+                    and existing.start_step <= next_step
+                    and existing.factor >= f_val
+                ):
+                    return existing
         # Current step's demand is already sampled; the next sampled step is the first affected.
-        ev = ShockEvent(kind, int(zone), float(factor), self.current_step + 1)
+        ev = ShockEvent(kind, z, f_val, next_step)
         self.overlay.events.append(ev)
         return ev
 
@@ -368,6 +428,18 @@ class LiveDemoSession:
         env, ctrl = self.envs[side], self.controllers[side]
         state = env.current_state
         obs = state.observation
+
+        pre_window_counts: np.ndarray | None = None
+        if side == "horizon":
+            stage1_pre = getattr(ctrl, "stage1", None)
+            gate_pre = getattr(stage1_pre, "_gate", None)
+            zones_pre = getattr(gate_pre, "zones", None)
+            if zones_pre:
+                pre_window_counts = np.array(
+                    [[len(w) for w in zg.windows] for zg in zones_pre], dtype=np.int64
+                )
+            else:
+                pre_window_counts = np.zeros((self.num_zones, self.h_max), dtype=np.int64)
 
         t0 = time.perf_counter()
         action = ctrl.act(obs)
@@ -417,7 +489,31 @@ class LiveDemoSession:
         if isinstance(stage1_out, Stage1Output):
             rec["continuous_targets"] = np.array(stage1_out.continuous_targets)
             rec["trusted_horizons"] = np.array(stage1_out.trusted_horizons)
-            rec["gate"] = _gate_arrays(stage1_out)
+            gate_dict = _gate_arrays(stage1_out)
+            gate_post = getattr(stage1, "_gate", None)
+            zones_post = getattr(gate_post, "zones", None)
+            if zones_post:
+                post_counts = np.array(
+                    [[len(w) for w in zg.windows] for zg in zones_post], dtype=np.int64
+                )
+                good_steps = np.array(
+                    [int(zg.consecutive_good_steps) for zg in zones_post], dtype=np.int64
+                )
+            else:
+                post_counts = (
+                    pre_window_counts.copy()
+                    if pre_window_counts is not None
+                    else np.zeros((self.num_zones, self.h_max), dtype=np.int64)
+                )
+                good_steps = np.zeros(self.num_zones, dtype=np.int64)
+            gate_dict["pre_window_counts"] = (
+                pre_window_counts
+                if pre_window_counts is not None
+                else post_counts.copy()
+            )
+            gate_dict["post_window_counts"] = post_counts
+            gate_dict["consecutive_good_steps"] = good_steps
+            rec["gate"] = gate_dict
         return rec
 
     def step(self, n: int = 1) -> int:
@@ -728,6 +824,389 @@ class LiveDemoSession:
             f"(queue {h_q} vs {b_q} on {self.baseline})."
         )
 
+    def _zone_effective_tau(self, zone: int) -> int:
+        obs = self.envs["horizon"].observation
+        stage1 = getattr(self.controllers["horizon"], "stage1", None)
+        aci_bufs = getattr(stage1, "aci_buffers", ())
+        if zone < len(aci_bufs):
+            return int(aci_bufs[zone].tau)
+        col = obs.transit_matrix[:, zone]
+        pos = col[col > 0]
+        tau = int(np.round(pos.mean())) if pos.size else 1
+        return int(np.clip(tau, 1, self.h_max))
+
+    def _build_decision_trace(self, z: int) -> dict[str, Any]:
+        obs_now = self.envs["horizon"].observation
+        stage1 = self.controllers["horizon"].stage1
+        h_max = int(self.h_max)
+        gamma = float(getattr(stage1, "discount_gamma", 0.95))
+        cap_c = float(self.spec.capacity_c)
+        epsilon = 0.2
+        disp = getattr(self.controllers["horizon"], "stage2", None)
+        if disp is not None and hasattr(disp, "epsilon"):
+            epsilon = float(disp.epsilon)
+        eta_weights = [round((h_max - eta + 1) / h_max, 2) for eta in range(1, _MAX_ETA + 1)]
+        tau_steps = self._zone_effective_tau(z)
+
+        if not self.history:
+            d_val = round(_clean_float(obs_now.observed_demand[z], 0.0), 2)
+            q_val = round(_clean_float(obs_now.queues[z], 0.0), 2)
+            idle_z = int(obs_now.idle_vehicles[z])
+            city_idle = int(obs_now.idle_vehicles.sum())
+            line1 = (
+                f"Cold-start t=0 on Zone Z{z}: observed demand {d_val:.1f} req, "
+                f"waiting queue {q_val:.1f} req, H=0/{h_max} (reactive persistence)."
+            )
+            line2 = (
+                f"All {idle_z} local idle vans remain stationed in Z{z} "
+                f"({city_idle} vans idle citywide) awaiting first dispatch step."
+            )
+            return {
+                "step": 0,
+                "zone_id": int(z),
+                "demand_and_queue": {
+                    "observed_demand": d_val,
+                    "waiting_queue": q_val,
+                    "post_service_queue": q_val,
+                    "immediate_workload": round(d_val + q_val, 2),
+                },
+                "trusted_forecast": {
+                    "earned_horizon": 0,
+                    "h_max": h_max,
+                    "lead_forecasts": [d_val] * h_max,
+                    "effective_sequence": [d_val] * h_max,
+                    "discount_gamma": round(gamma, 3),
+                    "discounted_rate": d_val,
+                },
+                "aci_safety_buffer": {
+                    "buffer_requests": 0.0,
+                    "per_step_rate": 0.0,
+                    "tau_steps": tau_steps,
+                    "gross_vehicle_need": round(d_val / max(cap_c, 1e-6), 2),
+                },
+                "eta_arrival_credit": {
+                    "arrivals_by_eta": [0] * _MAX_ETA,
+                    "weights_by_eta": eta_weights,
+                    "total_incoming_vans": 0,
+                    "credited_capacity_vans": 0.0,
+                    "stage1_continuous_target": round(d_val / max(cap_c, 1e-6), 2),
+                },
+                "fairness_and_mcf": {
+                    "epsilon_floor": round(epsilon, 2),
+                    "workload_share_pct": round(100.0 / self.num_zones, 1),
+                    "planner_share_pct": round(100.0 / self.num_zones, 1),
+                    "pre_rounding_floor_vans": round(epsilon * city_idle / self.num_zones, 2),
+                    "blended_raw_quota_vans": float(idle_z),
+                    "hamilton_integer_target": idle_z,
+                    "city_idle_vans": city_idle,
+                    "zone_idle_before": idle_z,
+                    "kept_local_vans": idle_z,
+                    "inbound_vans": 0,
+                    "outbound_vans": 0,
+                    "inbound_routes": [],
+                    "outbound_routes": [],
+                },
+                "explanation_lines": [line1, line2],
+                "explanation": f"{line1} {line2}",
+            }
+
+        last_rec = self.history[-1]
+        step_num = int(last_rec["step"])
+        rh = last_rec["horizon"]
+        gate = rh["gate"]
+
+        obs_dem_vec = np.asarray(rh["observed_demand"], dtype=np.float64)
+        pre_q_vec = np.asarray(rh["queue"], dtype=np.float64)
+        post_q_vec = np.asarray(rh["post_queue"], dtype=np.float64)
+        idle_vec = np.asarray(rh["idle"], dtype=np.int64)
+        cont_vec = np.asarray(rh["continuous_targets"], dtype=np.float64)
+
+        d_i = _clean_float(obs_dem_vec[z], 0.0)
+        q_i = _clean_float(pre_q_vec[z], 0.0)
+        post_q_i = _clean_float(post_q_vec[z], 0.0)
+        hz = int(rh["trusted_horizons"][z])
+        frz = bool(gate["window_frozen"][z])
+        fcs_z = np.asarray(gate["forecasts"][z], dtype=np.float64)
+        seq_z = np.array(
+            [fcs_z[ld - 1] if ld <= hz else d_i for ld in range(1, h_max + 1)],
+            dtype=np.float64,
+        )
+        weights = np.array([gamma**k for k in range(h_max)], dtype=np.float64)
+        disc_rate = _clean_float(float((seq_z @ weights) / weights.sum()), d_i)
+
+        buf_i = _clean_float(gate["aci_buffer"][z], 0.0)
+        buf_rate = buf_i / h_max
+        gross_need = _clean_float(((q_i / h_max) + disc_rate + buf_rate) / max(cap_c, 1e-6), 0.0)
+
+        arr_eta = [int(x) for x in rh["arrivals_by_eta"][z]]
+        incoming_total = int(sum(arr_eta))
+        eta_credit = sum(
+            arr_eta[eta - 1] * ((h_max - eta + 1) / h_max) for eta in range(1, _MAX_ETA + 1)
+        )
+        cont_target = _clean_float(cont_vec[z], max(0.0, gross_need - eta_credit))
+
+        city_idle = int(idle_vec.sum())
+        idle_z = int(idle_vec[z])
+        load_vec = pre_q_vec + obs_dem_vec
+        load_sum = float(load_vec.sum())
+        p_vec = (
+            load_vec / load_sum
+            if load_sum > 0.0
+            else np.full(self.num_zones, 1.0 / self.num_zones, dtype=np.float64)
+        )
+        cont_sum = float(cont_vec.sum())
+        q_vec = cont_vec / cont_sum if cont_sum > 0.0 else p_vec
+        share_vec = epsilon * p_vec + (1.0 - epsilon) * q_vec
+        share_sum = float(share_vec.sum())
+        if share_sum > 0.0:
+            share_vec = share_vec / share_sum
+
+        p_z = _clean_float(p_vec[z], 1.0 / self.num_zones)
+        q_z = _clean_float(q_vec[z], p_z)
+        floor_vans = _clean_float(epsilon * p_z * city_idle, 0.0)
+        raw_quota = _clean_float(share_vec[z] * city_idle, 0.0)
+        int_target = int(rh["int_targets"][z])
+        kept_vans = int(rh["flows"][z, z])
+
+        inbound_routes = [
+            {"origin": int(u), "count": int(cnt), "eta": int(eta)}
+            for u, v, cnt, eta in rh["active_flows"]
+            if v == z
+        ]
+        outbound_routes = [
+            {"dest": int(v), "count": int(cnt), "eta": int(eta)}
+            for u, v, cnt, eta in rh["active_flows"]
+            if u == z
+        ]
+        inbound_vans = int(sum(r["count"] for r in inbound_routes))
+        outbound_vans = int(sum(r["count"] for r in outbound_routes))
+
+        if frz or hz < h_max:
+            frz_note = " (calibration frozen)" if frz else ""
+            line1 = (
+                f"Trust Gate set Z{z} to H={hz}/{h_max}{frz_note} on {d_i:.1f} req demand + "
+                f"{q_i:.1f} queue; +{buf_i:.2f} ACI buffer and −{eta_credit:.2f} ETA credit "
+                f"yielded {cont_target:.2f} Stage 1 target → {int_target} MCF target."
+            )
+        else:
+            line1 = (
+                f"With full H={hz}/{h_max} trust (discounted {disc_rate:.2f} req/step), "
+                f"+{buf_i:.2f} ACI buffer, and −{eta_credit:.2f} ETA arrival credit, "
+                f"D2 blend + Hamilton rounding set Z{z} target to {int_target} vans (20% floor {floor_vans:.2f})."
+            )
+
+        if inbound_vans > 0 and outbound_vans == 0:
+            src_str = ", ".join(f"Z{r['origin']} ({r['count']}v, τ={r['eta']})" for r in inbound_routes[:3])
+            line2 = (
+                f"Zone Z{z} held {idle_z} local idle vans vs. target {int_target}, so OR-Tools MCF "
+                f"kept all {kept_vans} local vans and dispatched +{inbound_vans} inbound from {src_str}."
+            )
+        elif outbound_vans > 0 and inbound_vans == 0:
+            dst_str = ", ".join(f"Z{r['dest']} ({r['count']}v, τ={r['eta']})" for r in outbound_routes[:3])
+            line2 = (
+                f"Zone Z{z} had {idle_z} idle vans vs. target {int_target}, so OR-Tools MCF "
+                f"retained {kept_vans} locally and routed {outbound_vans} surplus vans to {dst_str}."
+            )
+        elif inbound_vans > 0 and outbound_vans > 0:
+            line2 = (
+                f"OR-Tools MCF kept {kept_vans} local vans, received +{inbound_vans} inbound, and "
+                f"sent {outbound_vans} outbound so Z{z} hit target {int_target} at minimum city travel cost."
+            )
+        else:
+            extra_in = (
+                f" ({incoming_total} in-transit vans already credited via D5)"
+                if incoming_total > 0
+                else ""
+            )
+            line2 = (
+                f"Zone Z{z}'s {idle_z} local idle vans matched its Hamilton-rounded MCF target "
+                f"({int_target}){extra_in}, requiring zero cross-zone dispatch on step {step_num}."
+            )
+
+        return {
+            "step": step_num,
+            "zone_id": int(z),
+            "demand_and_queue": {
+                "observed_demand": round(d_i, 2),
+                "waiting_queue": round(q_i, 2),
+                "post_service_queue": round(post_q_i, 2),
+                "immediate_workload": round(d_i + q_i, 2),
+            },
+            "trusted_forecast": {
+                "earned_horizon": hz,
+                "h_max": h_max,
+                "lead_forecasts": [round(_clean_float(v, 0.0), 2) for v in fcs_z],
+                "effective_sequence": [round(_clean_float(v, 0.0), 2) for v in seq_z],
+                "discount_gamma": round(gamma, 3),
+                "discounted_rate": round(disc_rate, 2),
+            },
+            "aci_safety_buffer": {
+                "buffer_requests": round(buf_i, 2),
+                "per_step_rate": round(buf_rate, 2),
+                "tau_steps": tau_steps,
+                "gross_vehicle_need": round(gross_need, 2),
+            },
+            "eta_arrival_credit": {
+                "arrivals_by_eta": arr_eta,
+                "weights_by_eta": eta_weights,
+                "total_incoming_vans": incoming_total,
+                "credited_capacity_vans": round(_clean_float(eta_credit, 0.0), 2),
+                "stage1_continuous_target": round(cont_target, 2),
+            },
+            "fairness_and_mcf": {
+                "epsilon_floor": round(epsilon, 2),
+                "workload_share_pct": round(p_z * 100.0, 1),
+                "planner_share_pct": round(q_z * 100.0, 1),
+                "pre_rounding_floor_vans": round(floor_vans, 2),
+                "blended_raw_quota_vans": round(raw_quota, 2),
+                "hamilton_integer_target": int_target,
+                "city_idle_vans": city_idle,
+                "zone_idle_before": idle_z,
+                "kept_local_vans": kept_vans,
+                "inbound_vans": inbound_vans,
+                "outbound_vans": outbound_vans,
+                "inbound_routes": inbound_routes,
+                "outbound_routes": outbound_routes,
+            },
+            "explanation_lines": [line1, line2],
+            "explanation": f"{line1} {line2}",
+        }
+
+    def _build_trust_xray(
+        self,
+        z: int,
+        steps_list: list[int],
+        start_idx: int,
+        focus_dem_series: list[float],
+        focus_h_series: list[int],
+        focus_frz_series: list[bool],
+        ordered_events: list[dict[str, Any]],
+        h_sum: dict[str, float],
+    ) -> dict[str, Any]:
+        stage1 = self.controllers["horizon"].stage1
+        h_max = int(self.h_max)
+        warmup_req = int(stage1.warmup_steps)
+        freeze_to = int(self.freeze_timeout)
+        rec_req = int(self._recovery_steps)
+        trip_factor = float(self._instant_trip_factor)
+
+        forecasts_by_lead: dict[str, list[float]] = {str(ld): [] for ld in range(1, h_max + 1)}
+        errors_by_lead: dict[str, list[float]] = {str(ld): [] for ld in range(1, h_max + 1)}
+        p99_by_lead: dict[str, list[float]] = {str(ld): [] for ld in range(1, h_max + 1)}
+        trip3x_by_lead: dict[str, list[float]] = {str(ld): [] for ld in range(1, h_max + 1)}
+        aci_series: list[float] = []
+        steps_frz_series: list[int] = []
+
+        for idx in range(start_idx, len(self.history)):
+            rh = self.history[idx]["horizon"]
+            g = rh["gate"]
+            aci_series.append(round(_clean_float(g["aci_buffer"][z], 0.0), 3))
+            steps_frz_series.append(int(g["steps_frozen"][z]))
+            for ld in range(1, h_max + 1):
+                key = str(ld)
+                fc_idx = idx - ld if idx >= ld else 0
+                fc_val = self.history[fc_idx]["horizon"]["gate"]["forecasts"][z, ld - 1]
+                err_val = g["normalized_errors"][z, ld - 1]
+                thr_val = g["thresholds"][z, ld - 1]
+                clean_thr = _clean_float(thr_val, 0.5)
+                forecasts_by_lead[key].append(round(_clean_float(fc_val, 0.0), 2))
+                errors_by_lead[key].append(round(_clean_float(err_val, 0.0), 3))
+                p99_by_lead[key].append(round(clean_thr, 3))
+                trip3x_by_lead[key].append(round(clean_thr * trip_factor, 3))
+
+        cold_leads: list[dict[str, Any]] = []
+        if self.history:
+            last_h = self.history[-1]["horizon"]
+            last_g = last_h["gate"]
+            cur_hz = int(last_h["trusted_horizons"][z])
+            pre_cnts = last_g["pre_window_counts"][z]
+            post_cnts = last_g["post_window_counts"][z]
+            raw_tr = last_g["trusted_leads"][z]
+            win_frz = bool(last_g["window_frozen"][z])
+            st_frz = int(last_g["steps_frozen"][z])
+            good_st = int(last_g["consecutive_good_steps"][z])
+            cur_aci = _clean_float(last_g["aci_buffer"][z], 0.0)
+            for ld in range(1, h_max + 1):
+                m_cnt = int(min(int(pre_cnts[ld - 1]), warmup_req))
+                cold_leads.append(
+                    {
+                        "lead": ld,
+                        "matured": m_cnt,
+                        "required": warmup_req,
+                        "window_samples": int(post_cnts[ld - 1]),
+                        "trusted": bool(ld <= cur_hz),
+                        "raw_trusted": bool(raw_tr[ld - 1]),
+                    }
+                )
+        else:
+            cur_hz = 0
+            win_frz = False
+            st_frz = 0
+            good_st = 0
+            cur_aci = 0.0
+            for ld in range(1, h_max + 1):
+                cold_leads.append(
+                    {
+                        "lead": ld,
+                        "matured": 0,
+                        "required": warmup_req,
+                        "window_samples": 0,
+                        "trusted": False,
+                        "raw_trusted": False,
+                    }
+                )
+
+        aci_bufs = stage1.aci_buffers
+        if z < len(aci_bufs):
+            z_cov_raw = aci_bufs[z].empirical_coverage
+            zone_cov_pct = _clean_float(z_cov_raw * 100.0, 90.0)
+        else:
+            zone_cov_pct = 90.0
+        city_cov_pct = _clean_float(h_sum["aci_coverage"] * 100.0, 90.0)
+
+        return {
+            "zone_id": int(z),
+            "h_max": h_max,
+            "warmup_required": warmup_req,
+            "diagnostic_mask_steps": int(self.warmup_steps),
+            "instant_trip_factor": round(trip_factor, 2),
+            "cold_start": {
+                "initial_horizon": 0,
+                "earned_horizon": cur_hz,
+                "h_max": h_max,
+                "warmup_required": warmup_req,
+                "leads": cold_leads,
+            },
+            "calibration": {
+                "window_frozen": win_frz,
+                "steps_frozen": st_frz,
+                "freeze_timeout": freeze_to,
+                "consecutive_good_steps": good_st,
+                "recovery_steps_required": rec_req,
+            },
+            "aci": {
+                "target_coverage_pct": 90.0,
+                "zone_empirical_coverage_pct": round(zone_cov_pct, 2),
+                "city_empirical_coverage_pct": round(city_cov_pct, 2),
+                "current_buffer": round(cur_aci, 3),
+                "tau_steps": self._zone_effective_tau(z),
+            },
+            "series": {
+                "steps": steps_list,
+                "observed_demand": focus_dem_series,
+                "forecasts_by_lead": forecasts_by_lead,
+                "errors_by_lead": errors_by_lead,
+                "p99_by_lead": p99_by_lead,
+                "trip3x_by_lead": trip3x_by_lead,
+                "earned_horizon": focus_h_series,
+                "aci_buffer": aci_series,
+                "window_frozen": focus_frz_series,
+                "steps_frozen": steps_frz_series,
+                "shock_events": ordered_events,
+            },
+            "decision_trace": self._build_decision_trace(z),
+        }
+
     def to_json_state(
         self,
         focus_zone: int | None = None,
@@ -758,6 +1237,30 @@ class LiveDemoSession:
 
         idle_total = int(obs_h.idle_vehicles.sum())
         transit_total = int(sum(batch.count for batch in obs_h.in_transit))
+        total_vans = int(self.spec.total_vehicles)
+        fleet_capacity = float(self.spec.capacity_c) * float(total_vans)
+        city_demand_req = (
+            float(np.sum(self.history[-1]["horizon"]["observed_demand"]))
+            if self.history
+            else float(np.sum(obs_h.observed_demand))
+        )
+        fleet_load_pct = round(
+            _clean_float(100.0 * city_demand_req / max(fleet_capacity, 1e-6), 0.0), 1
+        )
+        fleet_load_tone = _fleet_load_tone(fleet_load_pct)
+        demand_req_int = int(round(_clean_float(city_demand_req, 0.0)))
+        fleet_load_payload = {
+            "pct": fleet_load_pct,
+            "demand_req": round(_clean_float(city_demand_req, 0.0), 1),
+            "demand_req_int": demand_req_int,
+            "total_vans": total_vans,
+            "capacity_req": round(fleet_capacity, 1),
+            "tone": fleet_load_tone,
+            "label": (
+                f"Fleet Load: {int(round(fleet_load_pct))}% "
+                f"({demand_req_int} req / {total_vans} vans)"
+            ),
+        }
 
         # Build 8-zone payload & active MCF transfers
         zones_payload: list[dict[str, Any]] = []
@@ -880,13 +1383,16 @@ class LiveDemoSession:
         ordered_events = [shock_markers[k] for k in sorted(shock_markers)]
 
         # Build Focus-Zone Trust Gate Ladder (h = 1..5)
+        warmup_req = int(self.controllers["horizon"].stage1.warmup_steps)
         trust_ladder: list[dict[str, Any]] = []
         if self.history:
             last_gate = self.history[-1]["horizon"]["gate"]
             cur_hz = int(self.history[-1]["horizon"]["trusted_horizons"][z])
             raw_leads = last_gate["trusted_leads"][z]
+            fcs = last_gate["forecasts"][z]
             errs = last_gate["normalized_errors"][z]
             thrs = last_gate["thresholds"][z]
+            pre_cnts = last_gate["pre_window_counts"][z]
             cutoff_lead = cur_hz + 1 if cur_hz < self.h_max else None
             for ld in range(1, self.h_max + 1):
                 in_prefix = ld <= cur_hz
@@ -896,11 +1402,15 @@ class LiveDemoSession:
                         "trusted": bool(in_prefix),
                         "raw_trusted": bool(raw_leads[ld - 1]),
                         "is_cutoff": bool(cutoff_lead == ld),
+                        "forecast": round(_clean_float(fcs[ld - 1], 0.0), 2),
                         "error_norm": round(_clean_float(errs[ld - 1], 0.0), 3),
                         "p99_threshold": round(_clean_float(thrs[ld - 1], 0.5), 3),
+                        "matured_residuals": int(min(int(pre_cnts[ld - 1]), warmup_req)),
+                        "warmup_required": warmup_req,
                     }
                 )
         else:
+            init_dem = round(_clean_float(obs_h.observed_demand[z], 0.0), 2)
             for ld in range(1, self.h_max + 1):
                 trust_ladder.append(
                     {
@@ -908,10 +1418,24 @@ class LiveDemoSession:
                         "trusted": False,
                         "raw_trusted": False,
                         "is_cutoff": ld == 1,
+                        "forecast": init_dem,
                         "error_norm": 0.0,
                         "p99_threshold": 0.5,
+                        "matured_residuals": 0,
+                        "warmup_required": warmup_req,
                     }
                 )
+
+        trust_xray = self._build_trust_xray(
+            z,
+            steps_list,
+            start_idx,
+            focus_dem_series,
+            focus_h_series,
+            focus_frz_series,
+            ordered_events,
+            h_sum,
+        )
 
         raw_phase = self.current_phase
         phase_label, phase_tone, *_ = self._classify_regime()
@@ -929,6 +1453,8 @@ class LiveDemoSession:
             "phase_tone": phase_tone,
             "narrative": self._build_narrative(z, h_sum, b_sum),
             "decision_ms": decision_ms,
+            "fleet_load_pct": fleet_load_pct,
+            "fleet_load": fleet_load_payload,
             "h_max": int(self.h_max),
             "freeze_timeout": int(self.freeze_timeout),
             "kpis": {
@@ -965,4 +1491,5 @@ class LiveDemoSession:
                 "focus_frozen_flags": focus_frz_series,
             },
             "trust_ladder": trust_ladder,
+            "trust_xray": trust_xray,
         }

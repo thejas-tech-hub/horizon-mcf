@@ -18,7 +18,7 @@ The Finals evaluation uses the core tree from **`52d3ff1`**. The frozen checkout
 | Rule-based baselines | Implemented and tested. ProportionalGreedy, ProportionalMCF, and MaxMinFairShare. | Abhijith Bhat |
 | Integration and locked benchmark runner | Implemented and tested. Episode evaluation, fixed-horizon and adaptive ablations, paired statistics, censored recovery, and phase non-inferiority. | Thejas J |
 | Supplementary evidence | Implemented and tested. Isolated scalability to 100 zones and paired stress analysis with a separate seed cohort. | Abhijith Bhat |
-| Offline dashboard | README launcher renders saved reports and plots with Streamlit. The dashboard package is a placeholder. | Dhul Kifl |
+| Offline dashboard | Implemented and tested. 100% offline FastAPI + local Plotly.js 3-tab Mission-Control UI (`python scripts/run_demo.py`). | Dhul Kifl |
 | Stage 3 Residual PPO and NYC Taxi replay | Deferred under D7. | Future work |
 
 ## Frozen decisions
