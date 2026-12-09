@@ -54,7 +54,14 @@ All decisions below are frozen for the Perceptron Hackathon 2026 build unless ex
 
 ---
 
-## D7 — Finals NO-GO on Stage 3 Residual PPO & NYC Taxi Replay (2026-12-05)
+## D7 — Disciplined Finals Scope: Deferring Stage 3 Residual PPO & NYC Taxi Replay (2026-12-05)
 - **Status:** FROZEN
-- **Decision:** Formally issue a **NO-GO** for Finals on both **Stage 3 Residual PPO** (stretch) and **NYC Taxi replay** (optional). All remaining effort before Finals is focused on Stage 1–2 held-out evaluation (`TEST_SEEDS = 1000..1029`), ablations, statistical reporting, and offline demo reliability.
-- **Rationale:** Protects core Stage 1–2 scientific rigor, prevents unvalidated RL or noisy external data-cleaning artifacts from compromising reproducibility, and guarantees a fast, deterministic offline demo.
+- **Decision:** Formally defer **Stage 3 Residual PPO** (gated stretch) and **NYC Taxi replay** (optional external dataset) out of the Finals deliverable as a deliberate scope, schedule, and runtime-stability decision. All Finals engineering is concentrated on locked 30-seed Stage 1–2 evaluation (`TEST_SEEDS = 1000..1029`), controlled common-router ablations (`ProportionalMCF`, `Fixed-H0..H5`, `CUSUMReset`), adversarial stress testing (`Seeds 2000..2014`), and a deterministic 100% offline FastAPI Mission-Control demo.
+- **Rationale:** Disciplined engineering scope protects the mathematical interpretability, exact integer conservation, and sub-2 ms real-time latency of the Stage 1–2 pipeline, avoiding late-schedule RL training variance or ad-hoc external data-cleaning artifacts that would dilute causal attribution between the Trust Gate and OR-Tools MCF routing.
+
+---
+
+## D8 — Frozen-Core Provenance Across `52d3ff1` and `1b4f55a` Result Artifacts (2026-12-09)
+- **Status:** FROZEN
+- **Decision:** Core simulation, forecasting, trust-gating, allocation, and evaluation modules (`src/horizon_mcf/{contracts.py,simulator/,forecasting/,allocator/,runner/}`) remain strictly frozen at commit `52d3ff1`. Locked long-run and supplementary CSV artifacts (`experiments/results/finals_long_run_30seed/raw_episodes.csv`, `scalability/scalability_results.csv`, and `stress_analysis/stress_results.csv`) stamped `git_commit=1b4f55a` were executed on a post-freeze UI branch whose diff against `52d3ff1` across all core modules is completely empty (`git diff --exit-code 52d3ff1..1b4f55a -- src/horizon_mcf/contracts.py src/horizon_mcf/simulator src/horizon_mcf/forecasting src/horizon_mcf/allocator src/horizon_mcf/runner`).
+- **Rationale:** Explicitly records byte-identical frozen-core provenance for every locked CSV consumed by the offline Benchmark Evidence suite without re-running or altering pre-registered test outputs.

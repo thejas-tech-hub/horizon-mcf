@@ -17,6 +17,7 @@ from horizon_mcf.dashboard.session import (
     DEMO_PRESETS,
     SCENARIO_CHOICES,
     LiveDemoSession,
+    _fleet_load_tone,
     _format_zone_ranges,
     _vans,
 )
@@ -277,7 +278,23 @@ def test_evidence_loader_datasets_and_missing_dir_resilience(tmp_path: Path) -> 
     assert rfa["available"] is True
     hm_rec = next(b for b in rfa["recovery_bars"] if b["controller"] == "HORIZON-MCF")
     assert hm_rec["recovery_pct"] == pytest.approx(70.0, abs=0.5)
-    assert rfa["false_alarm_ratio_vs_cusum"] == pytest.approx(5.07, abs=0.1)
+    assert rfa["false_alarm_ratio_vs_cusum"] == pytest.approx(5.06, abs=0.01)
+
+    assert ev["headlines"][0]["title"] == "178/180 Seed Wins (98.9%)"
+    assert "30/30 on 4/5 standard regimes vs. Greedy" in ev["headlines"][0]["sub"]
+    assert "unadjusted Wilcoxon p = 1.86e-9" in ev["headlines"][0]["sub"]
+
+    stress = ev["stress_analysis"]
+    assert stress["available"] is True
+    assert stress["invariant_violations"] == 0
+    assert stress["stale_h0_within_10_steps"] == 15
+    assert set(stress["regimes"]) == {"tight_spatial_inversion", "stale_forecaster_shock"}
+    for reg_key in ("tight_spatial_inversion", "stale_forecaster_shock"):
+        bars = stress["regimes"][reg_key]["bars"]
+        assert len(bars) >= 4
+        hm_bar = next(b for b in bars if b["controller"] == "HORIZON-MCF")
+        assert 95.0 <= hm_bar["post_shock_fulfilment_pct"] <= 100.0
+        assert hm_bar["post_shock_ci95_pct"] >= 0.0
 
     sc = ev["scalability"]
     assert sc["available"] is True
@@ -361,6 +378,166 @@ def test_fastapi_endpoints_and_plotly_offline_bundle() -> None:
     assert r_ev.status_code == 200
     assert "headlines" in r_ev.json()
     assert len(SCENARIO_CHOICES) == 5
+
+
+def test_reconfigure_baseline_preserves_shocks_spikes_and_vehicle_conservation() -> None:
+    s = LiveDemoSession("stable", "ProportionalGreedy", seed=42)
+    s.step(30)
+    ev_shock = s.inject_persistent_shock(zone=2, factor=5.0)
+    s.step(8)
+    ev_spike = s.inject_one_step_spike(zone=5, factor=4.0)
+    s.step(6)
+    s.set_focus_zone(2)
+
+    horizon_demands_before = [r["horizon"]["observed_demand"].copy() for r in s.history]
+    horizon_flows_before = [r["horizon"]["flows"].copy() for r in s.history]
+    total_vans = s.spec.total_vehicles
+
+    for rival in ("CUSUMReset", "ProportionalMCF", "Fixed-H0", "Fixed-H5"):
+        s.reconfigure_baseline(rival)
+        assert s.baseline == rival
+        assert s.current_step == 44
+        assert s.focus_zone == 2
+        assert s.events == (ev_shock, ev_spike)
+
+        for idx, rec in enumerate(s.history):
+            np.testing.assert_array_equal(rec["horizon"]["observed_demand"], horizon_demands_before[idx])
+            np.testing.assert_array_equal(rec["baseline"]["observed_demand"], horizon_demands_before[idx])
+            np.testing.assert_array_equal(rec["horizon"]["flows"], horizon_flows_before[idx])
+            for side in s.SIDES:
+                side_rec = rec[side]
+                assert int(side_rec["idle"].sum()) + int(side_rec["in_transit_total"]) == total_vans
+                assert int(side_rec["flows"].sum()) == int(side_rec["idle"].sum())
+
+        st = s.to_json_state()
+        assert st["kpis"]["idle_vehicles"] + st["kpis"]["in_transit_vehicles"] == total_vans
+
+
+def test_api_state_exposes_fleet_load_forecasts_and_trust_xray() -> None:
+    # 1) Cold-start check (t = 10 < 21): H = 0, matured residuals < 20
+    s_cold = LiveDemoSession("stable", "ProportionalGreedy", seed=42)
+    s_cold.step(10)
+    st_cold = s_cold.to_json_state(focus_zone=0)
+    json.dumps(st_cold, allow_nan=False)
+    assert st_cold["zones"][0]["horizon"] == 0
+    assert st_cold["trust_xray"]["cold_start"]["initial_horizon"] == 0
+    assert st_cold["trust_xray"]["cold_start"]["earned_horizon"] == 0
+    assert all(ld["matured"] < 20 and not ld["trusted"] for ld in st_cold["trust_xray"]["cold_start"]["leads"])
+
+    # 2) FastAPI /api/state at calm (t = 45) & shock_demo (t = 165)
+    client = TestClient(create_app())
+    st_calm = client.get("/api/state").json()
+    assert 0.0 < st_calm["fleet_load_pct"] < 75.0
+    assert st_calm["fleet_load"]["tone"] == "emerald"
+    assert "Fleet Load:" in st_calm["fleet_load"]["label"]
+    assert "56 vans" in st_calm["fleet_load"]["label"]
+
+    for item in st_calm["trust_ladder"]:
+        assert "forecast" in item and item["forecast"] >= 0.0
+        assert item["matured_residuals"] == 20
+        assert item["warmup_required"] == 20
+
+    st_shock = client.post("/api/preset", json={"preset": "shock_demo", "playback": False}).json()
+    json.dumps(st_shock, allow_nan=False)
+    assert st_shock["fleet_load_pct"] > st_calm["fleet_load_pct"]
+    expected_shock_tone = (
+        "emerald"
+        if st_shock["fleet_load_pct"] < 75.0
+        else ("amber" if st_shock["fleet_load_pct"] <= 95.0 else "crimson")
+    )
+    assert st_shock["fleet_load"]["tone"] == expected_shock_tone == _fleet_load_tone(st_shock["fleet_load_pct"])
+
+    # Direct threshold contract check across <75 (emerald), 75-95 (amber), and >95 (crimson)
+    assert _fleet_load_tone(0.0) == "emerald"
+    assert _fleet_load_tone(74.9) == "emerald"
+    assert _fleet_load_tone(75.0) == "amber"
+    assert _fleet_load_tone(95.0) == "amber"
+    assert _fleet_load_tone(95.1) == "crimson"
+
+    xr = st_shock["trust_xray"]
+    assert xr["zone_id"] == 0
+    assert xr["h_max"] == 5
+    assert xr["calibration"]["freeze_timeout"] == 50
+    assert xr["aci"]["target_coverage_pct"] == 90.0
+
+    xs = xr["series"]
+    n_pts = len(xs["steps"])
+    assert n_pts > 0
+    assert len(xs["observed_demand"]) == n_pts
+    assert len(xs["earned_horizon"]) == n_pts
+    assert len(xs["aci_buffer"]) == n_pts
+    assert len(xs["window_frozen"]) == n_pts
+    for lead_key in ("1", "2", "3", "4", "5"):
+        assert len(xs["forecasts_by_lead"][lead_key]) == n_pts
+        assert len(xs["errors_by_lead"][lead_key]) == n_pts
+        assert len(xs["p99_by_lead"][lead_key]) == n_pts
+        assert len(xs["trip3x_by_lead"][lead_key]) == n_pts
+        np.testing.assert_allclose(
+            xs["trip3x_by_lead"][lead_key],
+            np.asarray(xs["p99_by_lead"][lead_key]) * 3.0,
+            atol=1e-2,
+        )
+
+    dt = xr["decision_trace"]
+    assert dt["step"] == st_shock["step"] - 1
+    assert dt["zone_id"] == 0
+    assert len(dt["eta_arrival_credit"]["arrivals_by_eta"]) == 4
+    assert dt["eta_arrival_credit"]["credited_capacity_vans"] >= 0.0
+    fm = dt["fairness_and_mcf"]
+    assert fm["zone_idle_before"] - fm["outbound_vans"] == fm["kept_local_vans"]
+    assert fm["kept_local_vans"] + fm["inbound_vans"] == fm["hamilton_integer_target"]
+    assert len(dt["explanation_lines"]) == 2
+    assert all(len(line) > 20 for line in dt["explanation_lines"])
+
+    # 3) Heavy live shock injection pushes fleet_load_pct upward cleanly into crimson (>95%)
+    st_heavy = client.post(
+        "/api/inject",
+        json={"kind": "shock", "zone": 1, "factor": 8.0, "steps": 2},
+    ).json()
+    json.dumps(st_heavy, allow_nan=False)
+    assert st_heavy["fleet_load_pct"] > st_shock["fleet_load_pct"]
+    assert st_heavy["fleet_load_pct"] > 95.0
+    assert st_heavy["fleet_load"]["tone"] == "crimson"
+
+
+def test_repeated_persistent_shocks_cap_at_5x_without_25x_stacking() -> None:
+    # 1) Repeated manual 5x clicks on the same unshocked zone stay capped at 5x (never 25x)
+    s = LiveDemoSession("shock", "ProportionalGreedy", seed=42)
+    s.jump_to_preset("calm")
+    base_z0 = float(s.effective_rates(s.current_step)[0])
+    s.inject_persistent_shock(zone=0, factor=5.0)
+    s.step(2)
+    assert s.effective_rates(s.current_step)[0] == pytest.approx(5.0 * base_z0)
+
+    s.inject_persistent_shock(zone=0, factor=5.0)
+    s.step(2)
+    assert s.effective_rates(s.current_step)[0] == pytest.approx(5.0 * base_z0)
+
+    # 2) Stepping across scheduled scenario shock at t=150 OR clicking again at t=165 stays capped at 5x
+    s.jump_to_preset("shock_demo")
+    assert s.effective_rates(s.current_step)[0] == pytest.approx(5.0 * base_z0)
+    s.inject_persistent_shock(zone=0, factor=5.0)
+    s.step(2)
+    assert s.effective_rates(s.current_step)[0] == pytest.approx(5.0 * base_z0)
+    st = s.to_json_state()
+    assert st["kpis"]["idle_vehicles"] + st["kpis"]["in_transit_vehicles"] == s.spec.total_vehicles
+
+
+def test_3tab_html_and_evidence_506x_parity() -> None:
+    client = TestClient(create_app())
+    html = client.get("/").text
+    assert "Trust-Gated Fleet Dispatch" in html
+    assert "Live Prototype" in html
+    assert "Trust X-Ray" in html
+    assert "Benchmark Evidence" in html
+    assert "5.06×" in html
+    assert "5.07×" not in html
+
+    ev = client.get("/api/evidence").json()
+    assert "stress_analysis" in ev
+    if ev["available"]:
+        assert ev["recovery_and_false_alarms"]["false_alarm_ratio_vs_cusum"] == pytest.approx(5.06, abs=0.01)
+        assert ev["stress_analysis"]["available"] is True
 
 
 def test_strict_offline_zero_external_urls() -> None:

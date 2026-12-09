@@ -1,29 +1,32 @@
-/* HORIZON-MCF Offline Single-Screen Finals Prototype Controller */
+/* HORIZON-MCF Offline 3-Tab Finals Mission-Control Controller */
 (() => {
   "use strict";
 
   const COLORS = {
-    canvas: "#070B14",
-    card: "#0F172A",
-    plotBg: "#0A101E",
-    border: "#1E293B",
-    grid: "rgba(148, 163, 184, 0.11)",
-    text: "#E2E8F0",
-    subtext: "#CBD5E1",
+    canvas: "#090B10",
+    card: "#11151E",
+    panel: "#161B26",
+    plotBg: "#0C0F16",
+    border: "rgba(255, 255, 255, 0.08)",
+    grid: "rgba(148, 163, 184, 0.10)",
     bright: "#F8FAFC",
+    subtext: "#CBD5E1",
     muted: "#94A3B8",
-    cyan: "#00E5FF",
-    cyanFill: "rgba(0, 229, 255, 0.11)",
+    cyan: "#38BDF8",
+    cyanFill: "rgba(56, 189, 248, 0.12)",
     emerald: "#10B981",
+    emeraldFill: "rgba(16, 185, 129, 0.13)",
     amber: "#F59E0B",
-    crimson: "#EF4444",
-    rival: "#FB7185",
+    crimson: "#F43F5E",
+    crimsonFill: "rgba(244, 63, 94, 0.16)",
     slate: "#94A3B8",
-    violet: "#8B5CF6",
+    slateMid: "#64748B",
+    slateDim: "#475569",
+    violet: "#A78BFA",
   };
 
-  const FONT_UI = "'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif";
-  const FONT_MONO = "'Cascadia Mono', 'Consolas', monospace";
+  const FONT_UI = "'Segoe UI Variable', 'Segoe UI', system-ui, -apple-system, sans-serif";
+  const FONT_MONO = "'Cascadia Code', 'Consolas', monospace";
   const PLOT_CONFIG = { displayModeBar: false, displaylogo: false, responsive: true };
 
   // SVG topology geometry (viewBox 760 × 520)
@@ -43,19 +46,24 @@
     };
   });
 
-  // Runtime state
+  // Runtime state & concurrency locks
   let latestState = null;
   let evidenceData = null;
-  let evidenceRendered = false;
-  let activeView = "live";
+  let activeView = "live"; // "live" | "xray" | "proof"
   let activePreset = "calm";
+  let xrayLead = 1; // 1..5
+  let proofBottomLeftMode = "scaling"; // "scaling" | "stress"
   let isPlaying = false;
   let autoPauseStep = null;
   let playTimer = null;
+  let inFlight = false;
   let stepInFlight = false;
+  let stateEpoch = 0;
   let activeVehicleCurves = [];
+  let zoneDomCache = [];
 
   // DOM elements
+  const svgStageWrap = document.getElementById("svg-stage-wrap");
   const svgEl = document.getElementById("city-map");
   const svgNS = svgEl.namespaceURI;
   const gGrid = document.getElementById("svg-grid");
@@ -63,6 +71,7 @@
   const gVehicles = document.getElementById("svg-vehicles");
   const gFlowCallout = document.getElementById("svg-flow-callout");
   const gZones = document.getElementById("svg-zones");
+  const mapTooltip = document.getElementById("map-tooltip");
 
   const btnPlay = document.getElementById("btn-play");
   const playIcon = document.getElementById("play-icon");
@@ -103,7 +112,7 @@
           y1: 16,
           x2: x,
           y2: 504,
-          stroke: "rgba(30, 41, 59, 0.35)",
+          stroke: "rgba(255, 255, 255, 0.035)",
           "stroke-width": 1,
         })
       );
@@ -115,7 +124,7 @@
           y1: y,
           x2: 736,
           y2: y,
-          stroke: "rgba(30, 41, 59, 0.35)",
+          stroke: "rgba(255, 255, 255, 0.035)",
           "stroke-width": 1,
         })
       );
@@ -126,7 +135,7 @@
         cy: HUB_Y,
         r: RING_RADIUS,
         fill: "none",
-        stroke: "rgba(51, 65, 85, 0.45)",
+        stroke: "rgba(148, 163, 184, 0.22)",
         "stroke-width": 1.2,
         "stroke-dasharray": "4 6",
       })
@@ -138,13 +147,219 @@
           y1: HUB_Y,
           x2: pos.x.toFixed(1),
           y2: pos.y.toFixed(1),
-          stroke: "rgba(30, 41, 59, 0.45)",
+          stroke: "rgba(255, 255, 255, 0.05)",
           "stroke-width": 1,
         })
       );
     }
   }
 
+  function buildPersistentZoneNodes() {
+    gZones.replaceChildren();
+    zoneDomCache = [];
+
+    for (let id = 0; id < 8; id += 1) {
+      const pos = ZONE_POSITIONS[id];
+      const grp = createSvg("g", {
+        class: "zone-group",
+        "data-zone": id,
+      });
+      grp.addEventListener("click", () => selectFocusZone(id));
+
+      const hoverRing = createSvg("circle", {
+        cx: pos.x.toFixed(1),
+        cy: pos.y.toFixed(1),
+        r: FOCUS_HALO_RADIUS,
+        fill: "none",
+        stroke: "rgba(248, 250, 252, 0.42)",
+        "stroke-width": 1.5,
+        class: "zone-hover-ring",
+      });
+      grp.appendChild(hoverRing);
+
+      const focusRing = createSvg("circle", {
+        cx: pos.x.toFixed(1),
+        cy: pos.y.toFixed(1),
+        r: FOCUS_HALO_RADIUS,
+        fill: "none",
+        stroke: COLORS.bright,
+        "stroke-width": 2.1,
+        opacity: 0,
+        class: "zone-focus-ring",
+      });
+      grp.appendChild(focusRing);
+
+      const arcs = [];
+      for (let h = 1; h <= 5; h += 1) {
+        const startDeg = -90 + (h - 1) * 72 + 6;
+        const endDeg = startDeg + 60;
+        const arc = createSvg("path", {
+          d: describeArc(pos.x, pos.y, TRUST_ARC_RADIUS, startDeg, endDeg),
+          fill: "none",
+          stroke: "#1E2534",
+          "stroke-width": 5.2,
+          "stroke-linecap": "round",
+          class: "trust-arc",
+        });
+        grp.appendChild(arc);
+        arcs.push(arc);
+      }
+
+      const coreCircle = createSvg("circle", {
+        cx: pos.x.toFixed(1),
+        cy: pos.y.toFixed(1),
+        r: NODE_RADIUS,
+        fill: "#0D1F1B",
+        stroke: COLORS.emerald,
+        "stroke-width": 1.9,
+        class: "zone-core",
+      });
+      grp.appendChild(coreCircle);
+
+      const zLabel = createSvg("text", {
+        x: pos.x.toFixed(1),
+        y: (pos.y - 4.5).toFixed(1),
+        "text-anchor": "middle",
+        fill: COLORS.bright,
+        "font-family": FONT_UI,
+        "font-size": "15",
+        "font-weight": "700",
+      });
+      zLabel.textContent = `Z${id}`;
+      grp.appendChild(zLabel);
+
+      const hLabel = createSvg("text", {
+        x: pos.x.toFixed(1),
+        y: (pos.y + 13).toFixed(1),
+        "text-anchor": "middle",
+        fill: COLORS.cyan,
+        "font-family": FONT_MONO,
+        "font-size": "12",
+        "font-weight": "700",
+      });
+      hLabel.textContent = "H=5";
+      grp.appendChild(hLabel);
+
+      const side = id >= 5 ? -1 : 1;
+      const qx = pos.x + side * 78;
+      const qy = pos.y - 8;
+      const qRect = createSvg("rect", {
+        x: (qx - 26).toFixed(1),
+        y: (qy - 11).toFixed(1),
+        width: "52",
+        height: "22",
+        rx: "11",
+        fill: "#11151E",
+        stroke: "rgba(255, 255, 255, 0.14)",
+        "stroke-width": 1.2,
+        class: "zone-q-rect",
+      });
+      grp.appendChild(qRect);
+
+      const qText = createSvg("text", {
+        x: qx.toFixed(1),
+        y: (qy + 4.2).toFixed(1),
+        "text-anchor": "middle",
+        fill: COLORS.subtext,
+        "font-family": FONT_MONO,
+        "font-size": "12",
+        "font-weight": "700",
+      });
+      qText.textContent = "Q: 0";
+      grp.appendChild(qText);
+
+      const fy = pos.y + 57;
+      const frozenGroup = createSvg("g", {
+        opacity: 0,
+        class: "zone-frozen-group",
+      });
+      frozenGroup.appendChild(
+        createSvg("rect", {
+          x: (pos.x - 31).toFixed(1),
+          y: (fy - 9).toFixed(1),
+          width: 62,
+          height: 18,
+          rx: 9,
+          fill: COLORS.crimson,
+          filter: "url(#glow-crimson)",
+        })
+      );
+      const fTxt = createSvg("text", {
+        x: pos.x.toFixed(1),
+        y: (fy + 3.5).toFixed(1),
+        "text-anchor": "middle",
+        fill: "#FFFFFF",
+        "font-family": FONT_MONO,
+        "font-size": "10",
+        "font-weight": "800",
+        "letter-spacing": "0.05em",
+      });
+      fTxt.textContent = "FROZEN";
+      frozenGroup.appendChild(fTxt);
+      grp.appendChild(frozenGroup);
+
+      gZones.appendChild(grp);
+      zoneDomCache.push({
+        id,
+        pos,
+        qx,
+        qy,
+        focusRing,
+        arcs,
+        coreCircle,
+        hLabel,
+        qRect,
+        qText,
+        frozenGroup,
+      });
+    }
+  }
+
+  function buildXraySelectors() {
+    const zoneWrap = document.getElementById("xray-zone-pills");
+    zoneWrap.replaceChildren();
+    for (let z = 0; z < 8; z += 1) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = z === 0 ? "seg-pill active" : "seg-pill";
+      btn.dataset.zone = String(z);
+      btn.textContent = `Z${z}`;
+      btn.addEventListener("click", () => selectFocusZone(z));
+      zoneWrap.appendChild(btn);
+    }
+
+    const leadWrap = document.getElementById("xray-lead-pills");
+    leadWrap.replaceChildren();
+    for (let ld = 1; ld <= 5; ld += 1) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = ld === xrayLead ? "seg-pill active" : "seg-pill";
+      btn.dataset.lead = String(ld);
+      btn.textContent = `h = ${ld}`;
+      btn.addEventListener("click", () => {
+        xrayLead = ld;
+        syncXrayLeadPills();
+        if (latestState && activeView === "xray") {
+          renderXrayErrorChart(latestState);
+        }
+      });
+      leadWrap.appendChild(btn);
+    }
+  }
+
+  function syncXrayZonePills(focusZone) {
+    document.querySelectorAll("#xray-zone-pills .seg-pill").forEach((btn) => {
+      btn.classList.toggle("active", Number(btn.dataset.zone) === focusZone);
+    });
+  }
+
+  function syncXrayLeadPills() {
+    document.querySelectorAll("#xray-lead-pills .seg-pill").forEach((btn) => {
+      btn.classList.toggle("active", Number(btn.dataset.lead) === xrayLead);
+    });
+  }
+
+  // --------------------------------------------------- Locked API & Playback Engine
   async function apiCall(path, method = "GET", body = null) {
     const opts = { method, headers: {} };
     if (body !== null) {
@@ -158,7 +373,19 @@
     return res.json();
   }
 
-  // --------------------------------------------------- Playback engine
+  async function runLockedAction(actionFn) {
+    if (inFlight) return;
+    inFlight = true;
+    stateEpoch += 1;
+    try {
+      await actionFn();
+    } catch (err) {
+      console.error("Action handler failed:", err);
+    } finally {
+      inFlight = false;
+    }
+  }
+
   function setPlaying(nextPlaying, stopAt = null) {
     isPlaying = Boolean(nextPlaying);
     autoPauseStep = isPlaying ? stopAt : null;
@@ -177,7 +404,11 @@
   function scheduleNextTick(delayMs = 220) {
     if (!isPlaying) return;
     playTimer = window.setTimeout(async () => {
-      if (!isPlaying || stepInFlight) return;
+      if (!isPlaying) return;
+      if (inFlight || stepInFlight) {
+        scheduleNextTick(90);
+        return;
+      }
       if (latestState && latestState.done) {
         setPlaying(false);
         return;
@@ -186,16 +417,20 @@
         setPlaying(false);
         return;
       }
+      const tickEpoch = stateEpoch;
       stepInFlight = true;
       try {
         const state = await apiCall("/api/step", "POST", { steps: 1 });
+        if (!isPlaying || tickEpoch !== stateEpoch) {
+          return;
+        }
         renderState(state);
         if (state.done || (autoPauseStep !== null && state.step >= autoPauseStep)) {
           setPlaying(false);
           return;
         }
       } catch (err) {
-        console.error(err);
+        console.error("Playback tick error:", err);
         setPlaying(false);
         return;
       } finally {
@@ -203,6 +438,32 @@
       }
       scheduleNextTick(220);
     }, delayMs);
+  }
+
+  // --------------------------------------------------- SVG Dispatch Tooltip Helpers
+  function showMapTooltip(text, clientX, clientY) {
+    if (!mapTooltip || !svgStageWrap) return;
+    mapTooltip.textContent = text;
+    mapTooltip.classList.remove("hidden");
+    const rect = svgStageWrap.getBoundingClientRect();
+    const tipW = mapTooltip.offsetWidth || 290;
+    const tipH = mapTooltip.offsetHeight || 28;
+    let x = clientX - rect.left + 12;
+    let y = clientY - rect.top - tipH - 8;
+    if (x + tipW > rect.width - 8) {
+      x = Math.max(8, rect.width - tipW - 8);
+    }
+    if (y < 8) {
+      y = Math.min(rect.height - tipH - 8, clientY - rect.top + 14);
+    }
+    mapTooltip.style.left = `${x.toFixed(0)}px`;
+    mapTooltip.style.top = `${y.toFixed(0)}px`;
+  }
+
+  function hideMapTooltip() {
+    if (mapTooltip) {
+      mapTooltip.classList.add("hidden");
+    }
   }
 
   // --------------------------------------------------- SVG City Map Renderer
@@ -215,7 +476,6 @@
     const ux = dx / dist;
     const uy = dy / dist;
 
-    // Trim endpoints cleanly outside the 5-segment Trust Ring
     const trimStart = TRUST_ARC_RADIUS + 8;
     const trimEnd = TRUST_ARC_RADIUS + 10;
     const p0 = { x: pA.x + ux * trimStart, y: pA.y + uy * trimStart };
@@ -223,14 +483,12 @@
 
     const mx = (p0.x + p2.x) * 0.5;
     const my = (p0.y + p2.y) * 0.5;
-    // Perpendicular offset bowed gently so bidirectional lanes separate cleanly
     const nx = -uy;
     const ny = ux;
     const isOpposite = Math.abs(origin - dest) === 4;
     const bow = isOpposite ? 72 : 28;
     const pc = { x: mx + nx * bow, y: my + ny * bow };
 
-    // True midpoint on quadratic Bézier at t = 0.5
     const mid = {
       x: 0.25 * p0.x + 0.5 * pc.x + 0.25 * p2.x,
       y: 0.25 * p0.y + 0.5 * pc.y + 0.25 * p2.y,
@@ -245,7 +503,6 @@
   }
 
   function renderCityMap(state) {
-    // Central Fleet Hub
     document.getElementById("hub-idle-total").textContent =
       `${state.kpis.idle_vehicles} / ${state.kpis.total_vehicles}`;
     document.getElementById("hub-transit").textContent =
@@ -260,32 +517,57 @@
         ? `${state.transfers.length} ${routeWord} · ${totalMoved} ${vanWord}`
         : "Fleet balanced";
 
-    // Dedicated sleek inline top-route pill in map header (zero SVG node collision)
     const topRouteEl = document.getElementById("map-top-route-badge");
     if (state.transfers.length > 0) {
       const topTr = state.transfers[0];
       const trVanWord = topTr.count === 1 ? "van" : "vans";
-      topRouteEl.textContent = `Z${topTr.origin} → Z${topTr.dest} · ${topTr.count} ${trVanWord} · τ=${topTr.eta}`;
+      topRouteEl.textContent = `Z${topTr.origin} → Z${topTr.dest} · ${topTr.count} ${trVanWord} · ETA ${topTr.eta}`;
       topRouteEl.classList.remove("hidden");
     } else {
       topRouteEl.textContent = "";
       topRouteEl.classList.add("hidden");
+      hideMapTooltip();
     }
 
-    // Active MCF Transfers + Vehicle Animation Curves
+    // Active MCF Transfers + Hover Tooltips + Vehicle Animation Curves
     gTransfers.replaceChildren();
     gFlowCallout.replaceChildren();
     const nextCurves = [];
 
     state.transfers.forEach((tr, idx) => {
       const curve = computeTransferCurve(tr.origin, tr.dest);
-      const width = Math.min(4.4, 1.8 + tr.count * 0.42);
+      const width = Math.min(4.2, 1.8 + tr.count * 0.4);
       const pathD =
         `M ${curve.p0.x.toFixed(1)} ${curve.p0.y.toFixed(1)} ` +
         `Q ${curve.pc.x.toFixed(1)} ${curve.pc.y.toFixed(1)} ` +
         `${curve.p2.x.toFixed(1)} ${curve.p2.y.toFixed(1)}`;
 
-      gTransfers.appendChild(
+      const vWord = tr.count === 1 ? "1 van" : `${tr.count} vans`;
+      const sWord = tr.eta === 1 ? "1 step" : `${tr.eta} steps`;
+      const tipText = `Z${tr.origin} → Z${tr.dest} · ${vWord} · ETA ${sWord} · Exact OR-Tools MCF dispatch`;
+
+      const trGroup = createSvg("g", {
+        class: "mcf-transfer-group",
+        "data-origin": tr.origin,
+        "data-dest": tr.dest,
+      });
+
+      const titleNode = createSvg("title");
+      titleNode.textContent = tipText;
+      trGroup.appendChild(titleNode);
+
+      // Wide transparent hit target for effortless auditorium mouse hover
+      trGroup.appendChild(
+        createSvg("path", {
+          d: pathD,
+          fill: "none",
+          stroke: "transparent",
+          "stroke-width": "15",
+          "pointer-events": "stroke",
+        })
+      );
+
+      trGroup.appendChild(
         createSvg("path", {
           d: pathD,
           fill: "none",
@@ -294,209 +576,110 @@
           "stroke-opacity": idx === 0 ? "0.92" : "0.62",
           "marker-end": "url(#mcf-arrow)",
           filter: "url(#glow-cyan)",
+          class: "mcf-transfer-line",
         })
       );
+
+      trGroup.addEventListener("mouseenter", (ev) => showMapTooltip(tipText, ev.clientX, ev.clientY));
+      trGroup.addEventListener("mousemove", (ev) => showMapTooltip(tipText, ev.clientX, ev.clientY));
+      trGroup.addEventListener("mouseleave", hideMapTooltip);
+
+      gTransfers.appendChild(trGroup);
 
       const dotCount = Math.min(3, Math.max(1, Math.ceil(tr.count / 2)));
       nextCurves.push({
         ...curve,
         dotCount,
         speed: 0.72 / Math.max(1, tr.eta * 0.65),
-        radius: idx === 0 ? 4.4 : 3.6,
+        radius: idx === 0 ? 4.2 : 3.5,
       });
     });
 
     activeVehicleCurves = nextCurves;
     rebuildVehicleDots();
 
-    // 8 Zone Nodes + 5-Segment Circular Trust Rings
-    gZones.replaceChildren();
+    // Update persistent 8 Zone Nodes in-place for smooth 180ms CSS transitions
+    if (zoneDomCache.length !== state.zones.length) {
+      buildPersistentZoneNodes();
+    }
     const postWarmup = state.step >= 25;
 
     for (const zone of state.zones) {
-      const pos = ZONE_POSITIONS[zone.id];
-      const isFocus = zone.id === state.focus_zone;
-      const grp = createSvg("g", {
-        class: "zone-group",
-        "data-zone": zone.id,
-      });
-      grp.addEventListener("click", () => selectFocusZone(zone.id));
+      const dom = zoneDomCache[zone.id];
+      if (!dom) continue;
 
-      // Subtle hover ring
-      grp.appendChild(
-        createSvg("circle", {
-          cx: pos.x.toFixed(1),
-          cy: pos.y.toFixed(1),
-          r: FOCUS_HALO_RADIUS,
-          fill: "none",
-          stroke: "rgba(248, 250, 252, 0.45)",
-          "stroke-width": 1.5,
-          class: "zone-hover-ring",
-        })
-      );
+      dom.focusRing.setAttribute("opacity", zone.id === state.focus_zone ? "1" : "0");
 
-      // Selected Focus Zone white outer ring
-      if (isFocus) {
-        grp.appendChild(
-          createSvg("circle", {
-            cx: pos.x.toFixed(1),
-            cy: pos.y.toFixed(1),
-            r: FOCUS_HALO_RADIUS,
-            fill: "none",
-            stroke: COLORS.bright,
-            "stroke-width": 2.2,
-          })
-        );
-      }
-
-      // 5-Segment Circular Trust Ring (h = 1..5)
       for (let h = 1; h <= 5; h += 1) {
-        const startDeg = -90 + (h - 1) * 72 + 6;
-        const endDeg = startDeg + 60;
+        const arc = dom.arcs[h - 1];
         const earned = h <= zone.horizon;
-        let segStroke = "#1E293B";
+        let segStroke = "#1E2534";
         let segFilter = "";
         if (earned) {
-          segStroke = COLORS.cyan;
-          segFilter = "url(#glow-cyan)";
+          segStroke = COLORS.emerald;
+          if (zone.id === state.focus_zone) {
+            segStroke = COLORS.cyan;
+            segFilter = "url(#glow-cyan)";
+          }
         } else if (zone.window_frozen || postWarmup) {
-          segStroke = h === zone.horizon + 1 ? COLORS.crimson : "rgba(239, 68, 68, 0.48)";
+          segStroke = h === zone.horizon + 1 ? COLORS.crimson : "rgba(244, 63, 94, 0.42)";
           if (h === zone.horizon + 1) segFilter = "url(#glow-crimson)";
         }
-        const arcAttrs = {
-          d: describeArc(pos.x, pos.y, TRUST_ARC_RADIUS, startDeg, endDeg),
-          fill: "none",
-          stroke: segStroke,
-          "stroke-width": 5.4,
-          "stroke-linecap": "round",
-        };
-        if (segFilter) arcAttrs.filter = segFilter;
-        grp.appendChild(createSvg("path", arcAttrs));
+        arc.setAttribute("stroke", segStroke);
+        if (segFilter) {
+          arc.setAttribute("filter", segFilter);
+        } else {
+          arc.removeAttribute("filter");
+        }
       }
 
-      // Inner Zone Circle colored by load_level
-      let nodeFill = "#091D19";
+      let nodeFill = "#0D1F1B";
       let nodeStroke = COLORS.emerald;
       let nodeFilter = "";
       if (zone.load_level === "high") {
-        nodeFill = "#2A0E15";
+        nodeFill = "#291019";
         nodeStroke = COLORS.crimson;
         nodeFilter = "url(#glow-crimson)";
       } else if (zone.load_level === "medium") {
-        nodeFill = "#241A09";
+        nodeFill = "#251B0B";
         nodeStroke = COLORS.amber;
       }
-
-      const circleAttrs = {
-        cx: pos.x.toFixed(1),
-        cy: pos.y.toFixed(1),
-        r: NODE_RADIUS,
-        fill: nodeFill,
-        stroke: nodeStroke,
-        "stroke-width": zone.load_level === "high" ? 2.4 : 1.9,
-      };
-      if (nodeFilter) circleAttrs.filter = nodeFilter;
-      grp.appendChild(createSvg("circle", circleAttrs));
-
-      // Zone ID + Earned Horizon H=k inside node (projector-ready 15px / 12px)
-      const zLabel = createSvg("text", {
-        x: pos.x.toFixed(1),
-        y: (pos.y - 4.5).toFixed(1),
-        "text-anchor": "middle",
-        fill: COLORS.bright,
-        "font-family": FONT_UI,
-        "font-size": "15",
-        "font-weight": "700",
-      });
-      zLabel.textContent = `Z${zone.id}`;
-      grp.appendChild(zLabel);
+      dom.coreCircle.setAttribute("fill", nodeFill);
+      dom.coreCircle.setAttribute("stroke", nodeStroke);
+      dom.coreCircle.setAttribute("stroke-width", zone.load_level === "high" ? "2.3" : "1.9");
+      if (nodeFilter) {
+        dom.coreCircle.setAttribute("filter", nodeFilter);
+      } else {
+        dom.coreCircle.removeAttribute("filter");
+      }
 
       const hColor =
         zone.horizon >= 5 ? COLORS.cyan : zone.horizon >= 3 ? COLORS.amber : COLORS.crimson;
-      const hLabel = createSvg("text", {
-        x: pos.x.toFixed(1),
-        y: (pos.y + 13).toFixed(1),
-        "text-anchor": "middle",
-        fill: hColor,
-        "font-family": FONT_MONO,
-        "font-size": "12",
-        "font-weight": "700",
-      });
-      hLabel.textContent = `H=${zone.horizon}`;
-      grp.appendChild(hLabel);
+      dom.hLabel.setAttribute("fill", hColor);
+      dom.hLabel.textContent = `H=${zone.horizon}`;
 
-      // Clean Queue Badge next to node (12px bold, clear of ring and FROZEN pill)
-      const side = zone.id >= 5 ? -1 : 1;
-      const qx = pos.x + side * 78;
-      const qy = pos.y - 8;
-      let qStroke = "#475569";
+      let qStroke = "rgba(255, 255, 255, 0.14)";
       let qTextCol = COLORS.subtext;
-      let qFill = "#0B1220";
+      let qFill = "#11151E";
       if (zone.queue >= 10) {
         qStroke = COLORS.crimson;
-        qTextCol = "#FCA5A5";
-        qFill = "rgba(127, 29, 29, 0.56)";
+        qTextCol = "#FDA4AF";
+        qFill = "rgba(136, 19, 55, 0.52)";
       } else if (zone.queue >= 3) {
         qStroke = COLORS.amber;
         qTextCol = "#FDE68A";
-        qFill = "rgba(120, 53, 15, 0.48)";
+        qFill = "rgba(120, 53, 15, 0.46)";
       }
-
       const qStr = `Q: ${zone.queue}`;
-      const qW = Math.max(50, qStr.length * 7.6 + 14);
-      grp.appendChild(
-        createSvg("rect", {
-          x: (qx - qW / 2).toFixed(1),
-          y: (qy - 11).toFixed(1),
-          width: qW.toFixed(1),
-          height: 22,
-          rx: 11,
-          fill: qFill,
-          stroke: qStroke,
-          "stroke-width": 1.2,
-        })
-      );
-      const qTxt = createSvg("text", {
-        x: qx.toFixed(1),
-        y: (qy + 4.2).toFixed(1),
-        "text-anchor": "middle",
-        fill: qTextCol,
-        "font-family": FONT_MONO,
-        "font-size": "12",
-        "font-weight": "700",
-      });
-      qTxt.textContent = qStr;
-      grp.appendChild(qTxt);
+      const qW = Math.max(50, qStr.length * 7.5 + 14);
+      dom.qRect.setAttribute("x", (dom.qx - qW / 2).toFixed(1));
+      dom.qRect.setAttribute("width", qW.toFixed(1));
+      dom.qRect.setAttribute("fill", qFill);
+      dom.qRect.setAttribute("stroke", qStroke);
+      dom.qText.setAttribute("fill", qTextCol);
+      dom.qText.textContent = qStr;
 
-      // Crisp crimson FROZEN pill directly beneath frozen zone
-      if (zone.window_frozen) {
-        const fy = pos.y + 57;
-        grp.appendChild(
-          createSvg("rect", {
-            x: (pos.x - 31).toFixed(1),
-            y: (fy - 9).toFixed(1),
-            width: 62,
-            height: 18,
-            rx: 9,
-            fill: COLORS.crimson,
-            filter: "url(#glow-crimson)",
-          })
-        );
-        const fTxt = createSvg("text", {
-          x: pos.x.toFixed(1),
-          y: (fy + 3.5).toFixed(1),
-          "text-anchor": "middle",
-          fill: "#FFFFFF",
-          "font-family": FONT_MONO,
-          "font-size": "10",
-          "font-weight": "800",
-          "letter-spacing": "0.05em",
-        });
-        fTxt.textContent = "FROZEN";
-        grp.appendChild(fTxt);
-      }
-
-      gZones.appendChild(grp);
+      dom.frozenGroup.setAttribute("opacity", zone.window_frozen ? "1" : "0");
     }
   }
 
@@ -509,14 +692,14 @@
     for (const curve of activeVehicleCurves) {
       for (let k = 0; k < curve.dotCount; k += 1) {
         const halo = createSvg("circle", {
-          r: (curve.radius * 2.1).toFixed(1),
-          fill: "rgba(0, 229, 255, 0.24)",
+          r: (curve.radius * 1.9).toFixed(1),
+          fill: "rgba(56, 189, 248, 0.2)",
         });
         const core = createSvg("circle", {
           r: curve.radius.toFixed(1),
-          fill: "#E0FCFF",
+          fill: "#F0F9FF",
           stroke: COLORS.cyan,
-          "stroke-width": 1.4,
+          "stroke-width": 1.3,
         });
         gVehicles.appendChild(halo);
         gVehicles.appendChild(core);
@@ -546,7 +729,7 @@
     window.requestAnimationFrame(animateVehicles);
   }
 
-  // --------------------------------------------------- KPIs, Ladder & Live Charts
+  // --------------------------------------------------- KPIs, Fleet Load & Trust Ladder
   function formatSigned(val, decimals, suffix = "") {
     const fixed = Math.abs(val).toFixed(decimals);
     const sign = val > 0 ? "+" : val < 0 ? "-" : "±";
@@ -591,13 +774,24 @@
     document.getElementById("decision-chip").textContent =
       `OR-Tools MCF · ${state.decision_ms.toFixed(2)} ms`;
 
+    // Real-Time Citywide Capacity Utilization (Fleet Load Pill)
+    const fleetPill = document.getElementById("fleet-load-pill");
+    if (fleetPill) {
+      const fl = state.fleet_load || {
+        pct: state.fleet_load_pct ?? 0,
+        tone: (state.fleet_load_pct ?? 0) < 75 ? "emerald" : (state.fleet_load_pct ?? 0) <= 95 ? "amber" : "crimson",
+        label: `Fleet Load: ${Math.round(state.fleet_load_pct ?? 0)}%`,
+      };
+      fleetPill.textContent = fl.label;
+      fleetPill.className = `meta-pill pill-${fl.tone} mono`;
+    }
+
     if (selectBaseline.value !== state.baseline_name) {
       selectBaseline.value = state.baseline_name;
     }
 
     const rivalLabel = shortRivalName(state.baseline_name);
 
-    // 3 Plain-English KPIs
     const served = state.kpis.orders_served_pct;
     document.getElementById("kpi-served-val").textContent = `${served.horizon.toFixed(2)}%`;
     applyDeltaBadge(
@@ -639,17 +833,17 @@
 
     const hBadge = document.getElementById("gate-h-badge");
     hBadge.textContent = `H = ${fz.horizon} / ${state.h_max}`;
-    hBadge.className = "meta-pill mono " + (
-      fz.horizon >= state.h_max
+    hBadge.className =
+      "meta-pill mono " +
+      (fz.horizon >= state.h_max
         ? "pill-cyan"
         : fz.horizon >= 3
         ? "pill-amber"
-        : "pill-crimson"
-    );
+        : "pill-crimson");
 
     const calBadge = document.getElementById("gate-cal-badge");
     if (fz.window_frozen) {
-      calBadge.textContent = `CALIBRATION FROZEN (${fz.steps_frozen}/${state.freeze_timeout})`;
+      calBadge.textContent = `FROZEN (${fz.steps_frozen}/${state.freeze_timeout})`;
       calBadge.className = "meta-pill mono pill-crimson";
     } else {
       calBadge.textContent = "Calibration: ACTIVE";
@@ -661,12 +855,12 @@
     for (const item of state.trust_ladder) {
       const block = document.createElement("div");
       block.setAttribute("role", "listitem");
-      const cls = item.trusted
+      block.className = item.trusted
         ? "lead-block trusted"
         : item.is_cutoff
         ? "lead-block cutoff"
         : "lead-block distrusted";
-      block.className = cls;
+      block.title = `Click to inspect Zone Z${fz.id}, lead h = ${item.lead} in Trust X-Ray`;
 
       const top = document.createElement("div");
       top.className = "lead-top mono";
@@ -680,11 +874,25 @@
         ? "✕ Cutoff"
         : "● Distrusted";
 
-      const metric = document.createElement("div");
-      metric.className = "lead-metric mono";
-      metric.textContent = `${item.error_norm.toFixed(2)} / ${item.p99_threshold.toFixed(2)}`;
+      const pred = document.createElement("div");
+      pred.className = "lead-pred mono";
+      const predVal = typeof item.forecast === "number" ? item.forecast : fz.demand;
+      pred.textContent = `Pred: ${predVal.toFixed(1)} req`;
 
-      block.append(top, verdict, metric);
+      const errLine = document.createElement("div");
+      errLine.className = "lead-metric mono";
+      errLine.textContent = `Err: ${item.error_norm.toFixed(2)}`;
+
+      const p99Line = document.createElement("div");
+      p99Line.className = "lead-metric mono";
+      p99Line.textContent = `P99: ${item.p99_threshold.toFixed(2)}`;
+
+      block.append(top, verdict, pred, errLine, p99Line);
+      block.addEventListener("click", () => {
+        xrayLead = item.lead;
+        syncXrayLeadPills();
+        switchView("xray");
+      });
       ladderEl.appendChild(block);
     }
   }
@@ -706,13 +914,8 @@
     return spans;
   }
 
-  function renderLiveCharts(state) {
-    if (typeof window.Plotly === "undefined") return;
-    const s = state.series;
-    const events = s.shock_events || [];
-
-    // 1) Top-Right Hero Chart: Diverging Waiting Queue Over Time
-    const queueShapes = events.map((ev) => ({
+  function eventMarkerLines(events, dashStyle = "dash") {
+    return (events || []).map((ev) => ({
       type: "line",
       xref: "x",
       yref: "paper",
@@ -722,11 +925,19 @@
       y1: 1,
       line: {
         color: ev.kind === "spike" ? COLORS.violet : COLORS.crimson,
-        width: 1.7,
-        dash: "dash",
+        width: 1.5,
+        dash: dashStyle,
       },
     }));
+  }
 
+  function renderLiveCharts(state) {
+    if (typeof window.Plotly === "undefined") return;
+    const s = state.series;
+    const events = s.shock_events || [];
+
+    // 1) Top-Right Hero Chart: Diverging Waiting Queue Over Time
+    const queueShapes = eventMarkerLines(events, "dash");
     const queueAnnotations = events.map((ev) => ({
       xref: "x",
       yref: "paper",
@@ -735,12 +946,12 @@
       yanchor: "top",
       text: ev.label,
       showarrow: false,
-      bgcolor: "rgba(7, 11, 20, 0.86)",
+      bgcolor: "rgba(12, 15, 22, 0.9)",
       borderpad: 2,
       font: {
         family: FONT_MONO,
-        size: 11,
-        color: ev.kind === "spike" ? "#C4B5FD" : "#FCA5A5",
+        size: 10.5,
+        color: ev.kind === "spike" ? "#DDD6FE" : "#FDA4AF",
       },
     }));
 
@@ -751,7 +962,7 @@
         type: "scatter",
         mode: "lines",
         name: state.baseline_name,
-        line: { color: COLORS.rival, width: 2.1, dash: "dash" },
+        line: { color: COLORS.slate, width: 2.1, dash: "dash" },
         hovertemplate: `${state.baseline_name} t=%{x}: <b>%{y:.0f} req</b><extra></extra>`,
       },
       {
@@ -760,7 +971,7 @@
         type: "scatter",
         mode: "lines",
         name: "HORIZON-MCF",
-        line: { color: COLORS.cyan, width: 2.6 },
+        line: { color: COLORS.cyan, width: 2.5 },
         fill: "tozeroy",
         fillcolor: COLORS.cyanFill,
         hovertemplate: "HORIZON-MCF t=%{x}: <b>%{y:.0f} req</b><extra></extra>",
@@ -771,32 +982,32 @@
     const queueLayout = {
       paper_bgcolor: COLORS.card,
       plot_bgcolor: COLORS.plotBg,
-      margin: { t: 28, r: 12, b: 30, l: 46 },
-      font: { family: FONT_UI, color: COLORS.subtext, size: 12 },
+      margin: { t: 26, r: 10, b: 28, l: 44 },
+      font: { family: FONT_UI, color: COLORS.subtext, size: 11.5 },
       title: {
         text: "Waiting Queue Over Time (requests · ↓ lower is better)",
         x: 0.01,
         xanchor: "left",
-        font: { size: 12.5, color: COLORS.subtext },
+        font: { size: 12, color: COLORS.subtext },
       },
       legend: {
         orientation: "h",
         x: 1,
         xanchor: "right",
         y: 1.16,
-        font: { size: 12, color: COLORS.subtext },
+        font: { size: 11.5, color: COLORS.subtext },
         bgcolor: "rgba(0,0,0,0)",
       },
       xaxis: {
         gridcolor: COLORS.grid,
         zeroline: false,
-        tickfont: { family: FONT_MONO, size: 12, color: COLORS.subtext },
+        tickfont: { family: FONT_MONO, size: 11.5, color: COLORS.subtext },
       },
       yaxis: {
         gridcolor: COLORS.grid,
         zeroline: false,
         range: [0, maxQ * 1.16],
-        tickfont: { family: FONT_MONO, size: 12, color: COLORS.subtext },
+        tickfont: { family: FONT_MONO, size: 11.5, color: COLORS.subtext },
       },
       shapes: queueShapes,
       annotations: queueAnnotations,
@@ -815,23 +1026,10 @@
         x1,
         y0: 0,
         y1: 1,
-        fillcolor: "rgba(239, 68, 68, 0.16)",
+        fillcolor: COLORS.crimsonFill,
         line: { width: 0 },
       })),
-      ...events.map((ev) => ({
-        type: "line",
-        xref: "x",
-        yref: "paper",
-        x0: ev.step,
-        x1: ev.step,
-        y0: 0,
-        y1: 1,
-        line: {
-          color: ev.kind === "spike" ? COLORS.violet : COLORS.crimson,
-          width: 1.4,
-          dash: "dot",
-        },
-      })),
+      ...eventMarkerLines(events, "dot"),
     ];
 
     const gateAnnotations = [];
@@ -845,9 +1043,9 @@
         yanchor: "top",
         text: "Calibration Frozen",
         showarrow: false,
-        bgcolor: "rgba(127, 29, 29, 0.78)",
+        bgcolor: "rgba(136, 19, 55, 0.84)",
         borderpad: 2,
-        font: { family: FONT_MONO, size: 11, color: "#FECACA" },
+        font: { family: FONT_MONO, size: 10.5, color: "#FFE4E6" },
       });
     }
 
@@ -859,7 +1057,7 @@
         mode: "lines",
         name: `Z${state.focus_zone} Demand`,
         yaxis: "y",
-        line: { color: COLORS.bright, width: 1.9 },
+        line: { color: COLORS.bright, width: 1.8 },
         hovertemplate: "Obs Demand t=%{x}: <b>%{y:.1f}</b><extra></extra>",
       },
       {
@@ -879,9 +1077,9 @@
         mode: "lines",
         name: "Earned H(t)",
         yaxis: "y2",
-        line: { color: COLORS.emerald, width: 2.3, shape: "hv" },
+        line: { color: COLORS.emerald, width: 2.2, shape: "hv" },
         fill: "tozeroy",
-        fillcolor: "rgba(16, 185, 129, 0.14)",
+        fillcolor: COLORS.emeraldFill,
         hovertemplate: "Earned H t=%{x}: <b>%{y}</b><extra></extra>",
       },
     ];
@@ -889,26 +1087,26 @@
     const gateLayout = {
       paper_bgcolor: COLORS.card,
       plot_bgcolor: COLORS.plotBg,
-      margin: { t: 24, r: 12, b: 28, l: 44 },
-      font: { family: FONT_UI, color: COLORS.subtext, size: 12 },
+      margin: { t: 22, r: 10, b: 26, l: 42 },
+      font: { family: FONT_UI, color: COLORS.subtext, size: 11.5 },
       legend: {
         orientation: "h",
         x: 0,
-        y: 1.17,
-        font: { size: 12, color: COLORS.subtext },
+        y: 1.18,
+        font: { size: 11.5, color: COLORS.subtext },
         bgcolor: "rgba(0,0,0,0)",
       },
       xaxis: {
         gridcolor: COLORS.grid,
         zeroline: false,
-        tickfont: { family: FONT_MONO, size: 12, color: COLORS.subtext },
+        tickfont: { family: FONT_MONO, size: 11.5, color: COLORS.subtext },
       },
       yaxis: {
         domain: [0.43, 1.0],
         gridcolor: COLORS.grid,
         zeroline: false,
-        title: { text: "Req", font: { size: 11.5, color: COLORS.subtext } },
-        tickfont: { family: FONT_MONO, size: 12, color: COLORS.subtext },
+        title: { text: "Req", font: { size: 11, color: COLORS.subtext } },
+        tickfont: { family: FONT_MONO, size: 11.5, color: COLORS.subtext },
       },
       yaxis2: {
         domain: [0.0, 0.32],
@@ -916,14 +1114,442 @@
         tickvals: [0, 3, 5],
         gridcolor: COLORS.grid,
         zeroline: false,
-        title: { text: "H(t)", font: { size: 11.5, color: COLORS.subtext } },
-        tickfont: { family: FONT_MONO, size: 12, color: COLORS.subtext },
+        title: { text: "H(t)", font: { size: 11, color: COLORS.subtext } },
+        tickfont: { family: FONT_MONO, size: 11.5, color: COLORS.subtext },
       },
       shapes: gateShapes,
       annotations: gateAnnotations,
     };
 
     window.Plotly.react("chart-trust-gate", gateTraces, gateLayout, PLOT_CONFIG);
+  }
+
+  // --------------------------------------------------- TAB 2: Trust X-Ray Renderer
+  function renderXrayErrorChart(state) {
+    if (typeof window.Plotly === "undefined" || !state.trust_xray) return;
+    const xr = state.trust_xray;
+    const xs = xr.series;
+    const cal = xr.calibration;
+    const leadKey = String(xrayLead);
+
+    const errBadge = document.getElementById("xray-error-badge");
+    if (cal.window_frozen) {
+      errBadge.textContent = `Lead h = ${xrayLead} · FROZEN (${cal.steps_frozen} / ${cal.freeze_timeout})`;
+      errBadge.className = "meta-pill mono pill-crimson";
+    } else {
+      errBadge.textContent = `Lead h = ${xrayLead} · Window ACTIVE`;
+      errBadge.className = "meta-pill mono pill-emerald";
+    }
+
+    const errs = xs.errors_by_lead[leadKey] || [];
+    const p99s = xs.p99_by_lead[leadKey] || [];
+    const trip3x = xs.trip3x_by_lead[leadKey] || [];
+    const frozenSpans = computeFrozenSpans(xs.steps, xs.window_frozen);
+
+    const shapes = [
+      ...frozenSpans.map(([x0, x1]) => ({
+        type: "rect",
+        xref: "x",
+        yref: "paper",
+        x0,
+        x1,
+        y0: 0,
+        y1: 1,
+        fillcolor: COLORS.crimsonFill,
+        line: { width: 0 },
+      })),
+      ...eventMarkerLines(xs.shock_events, "dot"),
+    ];
+
+    const annotations = [];
+    if (frozenSpans.length > 0) {
+      const [fx0, fx1] = frozenSpans[frozenSpans.length - 1];
+      const frzLabel = cal.window_frozen
+        ? `Window FROZEN (${cal.steps_frozen} / ${cal.freeze_timeout})`
+        : `50-Step Window Freeze Protected P99`;
+      annotations.push({
+        xref: "x",
+        yref: "paper",
+        x: (fx0 + fx1) * 0.5,
+        y: 0.98,
+        yanchor: "top",
+        text: frzLabel,
+        showarrow: false,
+        bgcolor: "rgba(136, 19, 55, 0.86)",
+        borderpad: 2,
+        font: { family: FONT_MONO, size: 10.5, color: "#FFE4E6" },
+      });
+    }
+
+    const maxErrY = Math.max(2.0, ...errs, ...trip3x) * 1.14;
+
+    window.Plotly.react(
+      "chart-xray-errors",
+      [
+        {
+          x: xs.steps,
+          y: errs,
+          type: "scatter",
+          mode: "lines",
+          name: `Norm Error e(h=${xrayLead})`,
+          line: { color: COLORS.cyan, width: 2.2 },
+          fill: "tozeroy",
+          fillcolor: "rgba(56, 189, 248, 0.08)",
+          hovertemplate: `e(h=${xrayLead}) t=%{x}: <b>%{y:.2f}</b><extra></extra>`,
+        },
+        {
+          x: xs.steps,
+          y: p99s,
+          type: "scatter",
+          mode: "lines",
+          name: "Rolling P99",
+          line: { color: COLORS.amber, width: 1.9, dash: "dash" },
+          hovertemplate: "Rolling P99 t=%{x}: <b>%{y:.2f}</b><extra></extra>",
+        },
+        {
+          x: xs.steps,
+          y: trip3x,
+          type: "scatter",
+          mode: "lines",
+          name: "3× P99 Instant Trip",
+          line: { color: COLORS.crimson, width: 1.8, dash: "dot" },
+          hovertemplate: "3× P99 Trip t=%{x}: <b>%{y:.2f}</b><extra></extra>",
+        },
+      ],
+      {
+        paper_bgcolor: COLORS.card,
+        plot_bgcolor: COLORS.plotBg,
+        margin: { t: 24, r: 12, b: 28, l: 46 },
+        font: { family: FONT_UI, color: COLORS.subtext, size: 11.5 },
+        legend: {
+          orientation: "h",
+          x: 0,
+          y: 1.16,
+          font: { size: 11.5, color: COLORS.subtext },
+          bgcolor: "rgba(0,0,0,0)",
+        },
+        xaxis: {
+          gridcolor: COLORS.grid,
+          zeroline: false,
+          tickfont: { family: FONT_MONO, size: 11.5, color: COLORS.subtext },
+        },
+        yaxis: {
+          gridcolor: COLORS.grid,
+          zeroline: false,
+          range: [0, maxErrY],
+          title: { text: "Norm Residual", font: { size: 11, color: COLORS.subtext } },
+          tickfont: { family: FONT_MONO, size: 11.5, color: COLORS.subtext },
+        },
+        shapes,
+        annotations,
+      },
+      PLOT_CONFIG
+    );
+  }
+
+  function renderXrayDecisionTrace(dt) {
+    document.getElementById("xray-trace-badge").textContent = `Step ${dt.step} · Zone Z${dt.zone_id}`;
+    const dq = dt.demand_and_queue;
+    const tf = dt.trusted_forecast;
+    const ab = dt.aci_safety_buffer;
+    const ea = dt.eta_arrival_credit;
+    const fm = dt.fairness_and_mcf;
+
+    const leadSeqStr =
+      tf.earned_horizon > 0
+        ? `h=1..${tf.earned_horizon}: [${tf.lead_forecasts
+            .slice(0, tf.earned_horizon)
+            .map((v) => v.toFixed(1))
+            .join(", ")}]`
+        : `persistence @ ${dq.observed_demand.toFixed(1)}`;
+
+    const rows = [
+      {
+        stage: "1. Demand & Queue",
+        math: `Obs ${dq.observed_demand.toFixed(1)} req + Queue ${dq.waiting_queue.toFixed(1)} req = ${dq.immediate_workload.toFixed(1)} req`,
+        hero: false,
+      },
+      {
+        stage: "2. Trusted Forecast",
+        math: `H = ${tf.earned_horizon}/${tf.h_max} (${leadSeqStr}) → ${tf.discounted_rate.toFixed(2)} req/step`,
+        hero: false,
+      },
+      {
+        stage: "3. ACI Safety Buffer",
+        math: `+${ab.buffer_requests.toFixed(2)} req (τ=${ab.tau_steps}) → ${ab.gross_vehicle_need.toFixed(2)} gross vans`,
+        hero: false,
+      },
+      {
+        stage: "4. ETA Arrival Credit (D5)",
+        math: `ETA[1..4]=[${ea.arrivals_by_eta.join(",")}] → −${ea.credited_capacity_vans.toFixed(2)} credit → ${ea.stage1_continuous_target.toFixed(2)} Stage 1`,
+        hero: false,
+      },
+      {
+        stage: "5. 20% Floor + MCF (D2, D4)",
+        math: `Floor ${fm.pre_rounding_floor_vans.toFixed(2)} · Hamilton → Target ${fm.hamilton_integer_target} vans (idle ${fm.zone_idle_before}, +${fm.inbound_vans}/−${fm.outbound_vans})`,
+        hero: true,
+      },
+    ];
+
+    const stepsEl = document.getElementById("xray-trace-steps");
+    stepsEl.replaceChildren();
+    for (const r of rows) {
+      const rowEl = document.createElement("div");
+      rowEl.setAttribute("role", "listitem");
+      rowEl.className = r.hero ? "trace-row trace-row-hero" : "trace-row";
+
+      const stEl = document.createElement("div");
+      stEl.className = "trace-stage";
+      stEl.textContent = r.stage;
+
+      const mEl = document.createElement("div");
+      mEl.className = "trace-math mono";
+      mEl.textContent = r.math;
+      mEl.title = r.math;
+
+      rowEl.append(stEl, mEl);
+      stepsEl.appendChild(rowEl);
+    }
+
+    const expEl = document.getElementById("xray-trace-explain");
+    expEl.replaceChildren();
+    const lines = dt.explanation_lines || [dt.explanation || ""];
+    for (const ln of lines) {
+      const p = document.createElement("p");
+      p.className = "trace-explain-line";
+      p.textContent = ln;
+      expEl.appendChild(p);
+    }
+  }
+
+  function renderXrayView(state) {
+    if (!state || !state.trust_xray) return;
+    const xr = state.trust_xray;
+    const xs = xr.series;
+    const cs = xr.cold_start;
+    const cal = xr.calibration;
+    const aci = xr.aci;
+
+    syncXrayZonePills(state.focus_zone);
+    syncXrayLeadPills();
+
+    // Top bar zone status summary
+    const statusEl = document.getElementById("xray-zone-status");
+    const calStr = cal.window_frozen
+      ? `FROZEN (${cal.steps_frozen}/${cal.freeze_timeout})`
+      : "Calibration ACTIVE";
+    statusEl.textContent = `Zone Z${xr.zone_id} · H = ${cs.earned_horizon} / ${cs.h_max} · ${calStr}`;
+    statusEl.className =
+      "meta-pill mono " +
+      (cal.window_frozen
+        ? "pill-crimson"
+        : cs.earned_horizon >= cs.h_max
+        ? "pill-cyan"
+        : "pill-amber");
+
+    // Panel 1: Cold-start strip + Multi-Lead Forecasts (h = 1, 3, 5)
+    document.getElementById("xray-coldstart-badge").textContent =
+      `H(0) = 0 → Earned H = ${cs.earned_horizon} / ${cs.h_max}`;
+    const stripEl = document.getElementById("xray-coldstart-strip");
+    stripEl.replaceChildren();
+    for (const ld of cs.leads) {
+      const chip = document.createElement("div");
+      const stateCls = ld.trusted
+        ? "matured-trusted"
+        : ld.matured < ld.required
+        ? "warming"
+        : "tripped";
+      chip.className = `coldstart-chip ${stateCls}`;
+      chip.title = `Lead h=${ld.lead}: ${ld.matured}/${ld.required} cold-start residuals matured (${ld.window_samples} total calibration samples)`;
+      const left = document.createElement("span");
+      left.textContent = `h=${ld.lead}`;
+      const right = document.createElement("span");
+      right.textContent = `${ld.matured}/${ld.required} matured`;
+      chip.append(left, right);
+      stripEl.appendChild(chip);
+    }
+
+    if (typeof window.Plotly !== "undefined") {
+      const fc1 = xs.forecasts_by_lead["1"] || [];
+      const fc3 = xs.forecasts_by_lead["3"] || [];
+      const fc5 = xs.forecasts_by_lead["5"] || [];
+
+      window.Plotly.react(
+        "chart-xray-forecasts",
+        [
+          {
+            x: xs.steps,
+            y: xs.observed_demand,
+            type: "scatter",
+            mode: "lines",
+            name: "Actual Demand",
+            line: { color: COLORS.bright, width: 2.0 },
+            hovertemplate: "Actual (Obs) t=%{x}: <b>%{y:.2f} req</b><extra></extra>",
+          },
+          {
+            x: xs.steps,
+            y: fc1,
+            type: "scatter",
+            mode: "lines",
+            name: "RLS h = 1",
+            line: { color: COLORS.cyan, width: 1.9 },
+            hovertemplate: "RLS h=1 t=%{x}: <b>%{y:.2f} req</b><extra></extra>",
+          },
+          {
+            x: xs.steps,
+            y: fc3,
+            type: "scatter",
+            mode: "lines",
+            name: "RLS h = 3",
+            line: { color: COLORS.amber, width: 1.7, dash: "dash" },
+            hovertemplate: "RLS h=3 t=%{x}: <b>%{y:.2f} req</b><extra></extra>",
+          },
+          {
+            x: xs.steps,
+            y: fc5,
+            type: "scatter",
+            mode: "lines",
+            name: "RLS h = 5",
+            line: { color: COLORS.slate, width: 1.7, dash: "dot" },
+            hovertemplate: "RLS h=5 t=%{x}: <b>%{y:.2f} req</b><extra></extra>",
+          },
+        ],
+        {
+          paper_bgcolor: COLORS.card,
+          plot_bgcolor: COLORS.plotBg,
+          margin: { t: 22, r: 12, b: 26, l: 44 },
+          font: { family: FONT_UI, color: COLORS.subtext, size: 11.5 },
+          legend: {
+            orientation: "h",
+            x: 0,
+            y: 1.18,
+            font: { size: 11.5, color: COLORS.subtext },
+            bgcolor: "rgba(0,0,0,0)",
+          },
+          xaxis: {
+            gridcolor: COLORS.grid,
+            zeroline: false,
+            tickfont: { family: FONT_MONO, size: 11.5, color: COLORS.subtext },
+          },
+          yaxis: {
+            gridcolor: COLORS.grid,
+            zeroline: false,
+            rangemode: "tozero",
+            title: { text: "Req / step", font: { size: 11, color: COLORS.subtext } },
+            tickfont: { family: FONT_MONO, size: 11.5, color: COLORS.subtext },
+          },
+          shapes: eventMarkerLines(xs.shock_events, "dot"),
+        },
+        PLOT_CONFIG
+      );
+
+      // Panel 2: Normalized Error vs Rolling P99 & 3x Trip
+      renderXrayErrorChart(state);
+
+      // Panel 3: Lag-by-Lag Horizon Recovery & ACI Safety Buffer
+      document.getElementById("xray-aci-badge").textContent =
+        `Target: 90% empirical coverage (${aci.zone_empirical_coverage_pct.toFixed(1)}% live)`;
+      const frozenSpans = computeFrozenSpans(xs.steps, xs.window_frozen);
+      const maxBuf = Math.max(1.5, ...(xs.aci_buffer || [0])) * 1.22;
+
+      window.Plotly.react(
+        "chart-xray-horizon-aci",
+        [
+          {
+            x: xs.steps,
+            y: xs.earned_horizon,
+            type: "scatter",
+            mode: "lines",
+            name: `Earned H(t) [0..${xr.h_max}]`,
+            yaxis: "y",
+            line: { color: COLORS.cyan, width: 2.3, shape: "hv" },
+            fill: "tozeroy",
+            fillcolor: COLORS.cyanFill,
+            hovertemplate: "Earned H t=%{x}: <b>%{y}</b><extra></extra>",
+          },
+          {
+            x: xs.steps,
+            y: xs.aci_buffer,
+            type: "scatter",
+            mode: "lines",
+            name: `ACI Buffer (+req, τ=${aci.tau_steps})`,
+            yaxis: "y2",
+            line: { color: COLORS.emerald, width: 2.1 },
+            fill: "tozeroy",
+            fillcolor: COLORS.emeraldFill,
+            hovertemplate: "ACI Buffer t=%{x}: <b>+%{y:.2f} req</b><extra></extra>",
+          },
+        ],
+        {
+          paper_bgcolor: COLORS.card,
+          plot_bgcolor: COLORS.plotBg,
+          margin: { t: 22, r: 12, b: 28, l: 46 },
+          font: { family: FONT_UI, color: COLORS.subtext, size: 11.5 },
+          legend: {
+            orientation: "h",
+            x: 0,
+            y: 1.17,
+            font: { size: 11.5, color: COLORS.subtext },
+            bgcolor: "rgba(0,0,0,0)",
+          },
+          xaxis: {
+            gridcolor: COLORS.grid,
+            zeroline: false,
+            tickfont: { family: FONT_MONO, size: 11.5, color: COLORS.subtext },
+          },
+          yaxis: {
+            domain: [0.50, 1.0],
+            range: [-0.3, xr.h_max + 0.5],
+            tickvals: [0, 1, 2, 3, 4, 5],
+            gridcolor: COLORS.grid,
+            zeroline: false,
+            title: { text: "H(t)", font: { size: 11, color: COLORS.subtext } },
+            tickfont: { family: FONT_MONO, size: 11.5, color: COLORS.subtext },
+          },
+          yaxis2: {
+            domain: [0.0, 0.39],
+            range: [0, maxBuf],
+            gridcolor: COLORS.grid,
+            zeroline: false,
+            title: { text: "+ACI", font: { size: 11, color: COLORS.subtext } },
+            tickfont: { family: FONT_MONO, size: 11.5, color: COLORS.subtext },
+          },
+          shapes: [
+            ...frozenSpans.map(([x0, x1]) => ({
+              type: "rect",
+              xref: "x",
+              yref: "paper",
+              x0,
+              x1,
+              y0: 0,
+              y1: 1,
+              fillcolor: COLORS.crimsonFill,
+              line: { width: 0 },
+            })),
+            ...eventMarkerLines(xs.shock_events, "dot"),
+          ],
+          annotations: [
+            {
+              xref: "paper",
+              yref: "paper",
+              x: 0.99,
+              y: 0.37,
+              xanchor: "right",
+              yanchor: "top",
+              text: "Target: 90% empirical coverage",
+              showarrow: false,
+              bgcolor: "rgba(12, 15, 22, 0.85)",
+              borderpad: 2,
+              font: { family: FONT_MONO, size: 10.5, color: "#6EE7B7" },
+            },
+          ],
+        },
+        PLOT_CONFIG
+      );
+    }
+
+    // Panel 4: Live 5-Stage Pipeline Trace + Plain-English Explanation
+    renderXrayDecisionTrace(xr.decision_trace);
   }
 
   function renderState(state) {
@@ -933,25 +1559,27 @@
     renderTrustGateCard(state);
     if (activeView === "live") {
       renderLiveCharts(state);
+    } else if (activeView === "xray") {
+      renderXrayView(state);
     }
   }
 
-  // --------------------------------------------------- View 2: 30-Seed Proof
+  // --------------------------------------------------- TAB 3: Benchmark Evidence
   function baseProofLayout(extra = {}) {
     return {
       paper_bgcolor: COLORS.card,
       plot_bgcolor: COLORS.plotBg,
       margin: { t: 24, r: 12, b: 36, l: 50 },
-      font: { family: FONT_UI, color: COLORS.subtext, size: 12 },
+      font: { family: FONT_UI, color: COLORS.subtext, size: 11.5 },
       xaxis: {
         gridcolor: COLORS.grid,
         zeroline: false,
-        tickfont: { family: FONT_UI, size: 12, color: COLORS.subtext },
+        tickfont: { family: FONT_UI, size: 11.5, color: COLORS.subtext },
       },
       yaxis: {
         gridcolor: COLORS.grid,
         zeroline: false,
-        tickfont: { family: FONT_MONO, size: 12, color: COLORS.subtext },
+        tickfont: { family: FONT_MONO, size: 11.5, color: COLORS.subtext },
       },
       ...extra,
     };
@@ -960,13 +1588,97 @@
   function barColorFor(ctrl) {
     if (ctrl === "HORIZON-MCF") return COLORS.cyan;
     if (ctrl === "CUSUMReset") return COLORS.amber;
-    if (ctrl === "ProportionalMCF") return "#60A5FA";
-    if (ctrl === "ProportionalGreedy") return COLORS.rival;
-    return "#64748B";
+    if (ctrl === "ProportionalMCF") return "#CBD5E1";
+    if (ctrl === "ProportionalGreedy") return COLORS.slate;
+    if (ctrl === "Fixed-H5") return COLORS.slateMid;
+    return COLORS.slateDim;
+  }
+
+  function renderStressCharts(ev) {
+    if (typeof window.Plotly === "undefined" || !ev || !ev.stress_analysis) return;
+    const st = ev.stress_analysis;
+    if (!st.available) return;
+
+    const plotRegime = (divId, regimeObj, yMinFloor) => {
+      if (!regimeObj || !regimeObj.bars || regimeObj.bars.length === 0) return;
+      const x = regimeObj.bars.map((b) => b.label);
+      const y = regimeObj.bars.map((b) => b.post_shock_fulfilment_pct);
+      const ci = regimeObj.bars.map((b) => b.post_shock_ci95_pct);
+      const slopes = regimeObj.bars.map((b) => b.queue_slope_mean);
+      const minVal = Math.min(...y.map((v, i) => v - ci[i]));
+      const lowY = Math.max(0, Math.min(yMinFloor, Math.floor(minVal - 0.8)));
+
+      window.Plotly.react(
+        divId,
+        [
+          {
+            type: "bar",
+            x,
+            y,
+            customdata: slopes,
+            marker: { color: regimeObj.bars.map((b) => barColorFor(b.controller)) },
+            error_y: { type: "data", array: ci, color: COLORS.bright, thickness: 1.2, width: 3 },
+            text: y.map((v) => `<b>${v.toFixed(2)}%</b>`),
+            textposition: "outside",
+            cliponaxis: false,
+            textfont: { family: FONT_MONO, size: 10.5, color: COLORS.bright },
+            hovertemplate:
+              "<b>%{x}</b><br>Post-shock fulfilment: <b>%{y:.2f}%</b><br>Queue slope: %{customdata:.3f} req/step<extra></extra>",
+          },
+        ],
+        baseProofLayout({
+          title: {
+            text: `${regimeObj.label} (Post-Shock %)`,
+            x: 0.02,
+            font: { size: 11.5, color: COLORS.subtext },
+          },
+          margin: { t: 28, r: 8, b: 36, l: 46 },
+          xaxis: {
+            gridcolor: COLORS.grid,
+            tickfont: { family: FONT_UI, size: 10.5, color: COLORS.subtext },
+          },
+          yaxis: {
+            gridcolor: COLORS.grid,
+            range: [lowY, 100.8],
+            ticksuffix: "%",
+            tickfont: { family: FONT_MONO, size: 11, color: COLORS.subtext },
+          },
+        }),
+        PLOT_CONFIG
+      );
+    };
+
+    plotRegime("chart-proof-stress-inv", st.regimes.tight_spatial_inversion, 94.0);
+    plotRegime("chart-proof-stress-stale", st.regimes.stale_forecaster_shock, 98.2);
+  }
+
+  function updateProofBottomLeftMode(mode) {
+    proofBottomLeftMode = mode;
+    const isScaling = mode === "scaling";
+    document.getElementById("btn-mode-scaling").classList.toggle("active", isScaling);
+    document.getElementById("btn-mode-stress").classList.toggle("active", !isScaling);
+    document.getElementById("wrap-proof-scaling").classList.toggle("hidden", !isScaling);
+    document.getElementById("wrap-proof-stress").classList.toggle("hidden", isScaling);
+
+    const badgeEl = document.getElementById("badge-proof-scale");
+    if (evidenceData) {
+      if (isScaling && evidenceData.scalability && evidenceData.scalability.available) {
+        badgeEl.textContent = `${evidenceData.scalability.conservation_violations} Conservation Violations`;
+        badgeEl.className = "meta-pill pill-emerald mono";
+      } else if (!isScaling && evidenceData.stress_analysis && evidenceData.stress_analysis.available) {
+        const st = evidenceData.stress_analysis;
+        badgeEl.textContent = `${st.stale_h0_within_10_steps}/${st.n_seeds} H→0 Fallback · ${st.invariant_violations} Violations`;
+        badgeEl.className = "meta-pill pill-cyan mono";
+        renderStressCharts(evidenceData);
+      }
+    }
+    window.requestAnimationFrame(resizeVisiblePlots);
   }
 
   function renderProofView(ev) {
-    // 1. Top 4 Headline Pills (crisp, non-truncating)
+    if (!ev) return;
+
+    // 1. Top 4 Headline Cards
     const headlinesEl = document.getElementById("proof-headlines");
     headlinesEl.replaceChildren();
     for (const h of ev.headlines) {
@@ -974,7 +1686,7 @@
       card.className = `headline-pill accent-${h.accent}`;
       const title = document.createElement("div");
       title.className = "headline-title";
-      title.textContent = h.title.replace("100% Win Rate vs Greedy", "100% Win vs Greedy");
+      title.textContent = h.title;
       const sub = document.createElement("div");
       sub.className = "headline-sub";
       sub.textContent = h.sub;
@@ -984,11 +1696,11 @@
 
     if (typeof window.Plotly === "undefined") return;
 
-    // 2. Chart 1: Shock Queue Slope
+    // 2. Chart 1: Shock Queue Slope + ProportionalMCF Ablation
     const qCtrl = ev.shock_queue_control;
     if (qCtrl.available) {
       document.getElementById("badge-proof-slope").textContent =
-        `${qCtrl.ratio_vs_greedy.toFixed(1)}× Lower vs Greedy · ${qCtrl.ratio_vs_propmcf.toFixed(1)}× vs PropMCF`;
+        `${qCtrl.ratio_vs_propmcf.toFixed(1)}× vs PropMCF · ${qCtrl.ratio_vs_greedy.toFixed(1)}× vs Greedy`;
       const x = qCtrl.bars.map((b) => b.label);
       const y = qCtrl.bars.map((b) => b.mean);
       const ci = qCtrl.bars.map((b) => b.ci95);
@@ -1007,7 +1719,7 @@
             text: y.map((v) => `<b>${v.toFixed(4)}</b>`),
             textposition: "outside",
             cliponaxis: false,
-            textfont: { family: FONT_MONO, size: 12, color: COLORS.bright, weight: 700 },
+            textfont: { family: FONT_MONO, size: 11.5, color: COLORS.bright },
             hovertemplate: "<b>%{x}</b>: %{y:.4f} req/step<extra></extra>",
           },
         ],
@@ -1015,15 +1727,18 @@
           yaxis: {
             gridcolor: COLORS.grid,
             range: [0, topY],
-            title: { text: "Queue Drift Slope (req/step · ↓ better)", font: { size: 12, color: COLORS.subtext } },
-            tickfont: { family: FONT_MONO, size: 12, color: COLORS.subtext },
+            title: {
+              text: "Queue Drift Slope (req/step · ↓ better)",
+              font: { size: 11.5, color: COLORS.subtext },
+            },
+            tickfont: { family: FONT_MONO, size: 11.5, color: COLORS.subtext },
           },
         }),
         PLOT_CONFIG
       );
     }
 
-    // 3. Chart 2: Shock Recovery % & 5k-Step False Alarms
+    // 3. Chart 2: Shock Recovery % & 5k-Step False Alarms (5.06×)
     const recFa = ev.recovery_and_false_alarms;
     if (recFa.available) {
       const hmRec = recFa.recovery_bars.find((b) => b.controller === "HORIZON-MCF");
@@ -1044,18 +1759,22 @@
             text: ry.map((v) => `<b>${v.toFixed(0)}%</b>`),
             textposition: "outside",
             cliponaxis: false,
-            textfont: { family: FONT_MONO, size: 12, color: COLORS.bright, weight: 700 },
+            textfont: { family: FONT_MONO, size: 11.5, color: COLORS.bright },
             hovertemplate: "<b>%{x}</b>: %{y:.1f}% recovered<extra></extra>",
           },
         ],
         baseProofLayout({
-          title: { text: "Shock Recovery % (↑ Better)", x: 0.02, font: { size: 12, color: COLORS.subtext } },
-          margin: { t: 30, r: 8, b: 34, l: 44 },
+          title: {
+            text: "Shock Recovery % (↑ Better)",
+            x: 0.02,
+            font: { size: 11.5, color: COLORS.subtext },
+          },
+          margin: { t: 28, r: 8, b: 34, l: 44 },
           yaxis: {
             gridcolor: COLORS.grid,
             range: [0, 95],
             ticksuffix: "%",
-            tickfont: { family: FONT_MONO, size: 12, color: COLORS.subtext },
+            tickfont: { family: FONT_MONO, size: 11.5, color: COLORS.subtext },
           },
         }),
         PLOT_CONFIG
@@ -1077,29 +1796,31 @@
             text: fy.map((v) => `<b>${v.toFixed(2)}%</b>`),
             textposition: "outside",
             cliponaxis: false,
-            textfont: { family: FONT_MONO, size: 12, color: COLORS.bright, weight: 700 },
-            hovertemplate: "<b>%{x}</b>: %{y:.2f}% false-alarm rate<extra></extra>",
+            textfont: { family: FONT_MONO, size: 11.5, color: COLORS.bright },
+            hovertemplate: "<b>%{x}</b>: %{y:.3f}% false-alarm rate<extra></extra>",
           },
         ],
         baseProofLayout({
-          title: { text: "5k-Step False Alarms (↓ Better)", x: 0.02, font: { size: 12, color: COLORS.subtext } },
-          margin: { t: 30, r: 8, b: 34, l: 48 },
+          title: {
+            text: "5k-Step False Alarms (↓ Better)",
+            x: 0.02,
+            font: { size: 11.5, color: COLORS.subtext },
+          },
+          margin: { t: 28, r: 8, b: 34, l: 48 },
           yaxis: {
             gridcolor: COLORS.grid,
             range: [0, fTop],
             ticksuffix: "%",
-            tickfont: { family: FONT_MONO, size: 12, color: COLORS.subtext },
+            tickfont: { family: FONT_MONO, size: 11.5, color: COLORS.subtext },
           },
         }),
         PLOT_CONFIG
       );
     }
 
-    // 4. Chart 3: Real-Time Scalability (N = 8..100)
+    // 4. Chart 3A: Real-Time Scalability (N = 8..100) + Chart 3B: Adversarial Stress
     const sc = ev.scalability;
     if (sc.available) {
-      document.getElementById("badge-proof-scale").textContent =
-        `${sc.conservation_violations} Conservation Violations`;
       window.Plotly.react(
         "chart-proof-scaling",
         [
@@ -1109,7 +1830,7 @@
             type: "scatter",
             mode: "lines+markers",
             name: "Stage 1 Planner p95",
-            line: { color: COLORS.emerald, width: 2.2 },
+            line: { color: COLORS.emerald, width: 2.1 },
             marker: { size: 7, color: COLORS.emerald },
           },
           {
@@ -1118,7 +1839,7 @@
             type: "scatter",
             mode: "lines+markers",
             name: "Stage 2 OR-Tools MCF p95",
-            line: { color: COLORS.amber, width: 2.2 },
+            line: { color: COLORS.amber, width: 2.1 },
             marker: { size: 7, symbol: "diamond", color: COLORS.amber },
           },
           {
@@ -1127,36 +1848,39 @@
             type: "scatter",
             mode: "lines+markers",
             name: "Total p95 Latency",
-            line: { color: COLORS.cyan, width: 2.6 },
+            line: { color: COLORS.cyan, width: 2.5 },
             marker: { size: 8, symbol: "square", color: COLORS.cyan },
           },
         ],
         baseProofLayout({
-          margin: { t: 28, r: 14, b: 40, l: 50 },
+          margin: { t: 26, r: 14, b: 38, l: 50 },
           legend: {
             orientation: "h",
             x: 0,
             y: 1.16,
-            font: { size: 12, color: COLORS.subtext },
+            font: { size: 11.5, color: COLORS.subtext },
             bgcolor: "rgba(0,0,0,0)",
           },
           xaxis: {
             gridcolor: COLORS.grid,
-            title: { text: "City Zones N (6 vans / zone)", font: { size: 12, color: COLORS.subtext } },
-            tickfont: { family: FONT_MONO, size: 12, color: COLORS.subtext },
+            title: { text: "City Zones N (6 vans / zone)", font: { size: 11.5, color: COLORS.subtext } },
+            tickfont: { family: FONT_MONO, size: 11.5, color: COLORS.subtext },
           },
           yaxis: {
             gridcolor: COLORS.grid,
             rangemode: "tozero",
-            title: { text: "p95 Latency (ms)", font: { size: 12, color: COLORS.subtext } },
-            tickfont: { family: FONT_MONO, size: 12, color: COLORS.subtext },
+            title: { text: "p95 Latency (ms)", font: { size: 11.5, color: COLORS.subtext } },
+            tickfont: { family: FONT_MONO, size: 11.5, color: COLORS.subtext },
           },
         }),
         PLOT_CONFIG
       );
     }
 
-    // 5. Card 4: Calibration & Scientific Honesty
+    renderStressCharts(ev);
+    updateProofBottomLeftMode(proofBottomLeftMode);
+
+    // 5. Card 4: Calibration & Scientific Honesty (21 / 23 PASS)
     const cal = ev.calibration_and_honesty;
     if (cal.available) {
       document.getElementById("badge-proof-honesty").textContent =
@@ -1185,12 +1909,12 @@
               type: "bar",
               x: sx,
               y: sy,
-              marker: { color: "rgba(0, 229, 255, 0.78)" },
+              marker: { color: "rgba(56, 189, 248, 0.82)" },
               error_y: { type: "data", array: sci, color: COLORS.bright, thickness: 1.2, width: 3 },
               text: sy.map((v) => `<b>${v.toFixed(1)}%</b>`),
               textposition: "outside",
               cliponaxis: false,
-              textfont: { family: FONT_MONO, size: 12, color: COLORS.bright, weight: 700 },
+              textfont: { family: FONT_MONO, size: 11.5, color: COLORS.bright },
               hovertemplate: "<b>%{x}</b>: %{y:.2f}% empirical ACI coverage<extra></extra>",
             },
           ],
@@ -1198,14 +1922,14 @@
             title: {
               text: "Empirical ACI Coverage Across All 6 Regimes vs. 90.0% Target",
               x: 0.01,
-              font: { size: 12, color: COLORS.subtext },
+              font: { size: 11.5, color: COLORS.subtext },
             },
-            margin: { t: 28, r: 12, b: 30, l: 50 },
+            margin: { t: 26, r: 12, b: 28, l: 50 },
             yaxis: {
               gridcolor: COLORS.grid,
               range: [88.0, 92.4],
               ticksuffix: "%",
-              tickfont: { family: FONT_MONO, size: 12, color: COLORS.subtext },
+              tickfont: { family: FONT_MONO, size: 11.5, color: COLORS.subtext },
             },
             shapes: [
               {
@@ -1224,14 +1948,14 @@
         );
       }
     }
-
-    evidenceRendered = true;
   }
 
   // --------------------------------------------------- Interactive Handlers
   async function selectFocusZone(zoneId) {
-    const state = await apiCall("/api/config", "POST", { focus_zone: zoneId });
-    renderState(state);
+    await runLockedAction(async () => {
+      const state = await apiCall("/api/config", "POST", { focus_zone: zoneId });
+      renderState(state);
+    });
   }
 
   function highlightPresetPill(presetName) {
@@ -1244,27 +1968,48 @@
   async function switchView(nextView) {
     activeView = nextView;
     const isLive = nextView === "live";
-    if (!isLive && isPlaying) {
+    const isXray = nextView === "xray";
+    const isProof = nextView === "proof";
+
+    if (isProof && isPlaying) {
       setPlaying(false);
     }
-    document.getElementById("tab-live").classList.toggle("active", isLive);
-    document.getElementById("tab-live").setAttribute("aria-selected", String(isLive));
-    document.getElementById("tab-proof").classList.toggle("active", !isLive);
-    document.getElementById("tab-proof").setAttribute("aria-selected", String(!isLive));
 
-    document.getElementById("narrative-banner").classList.toggle("hidden", !isLive);
+    for (const [id, active] of [
+      ["tab-live", isLive],
+      ["tab-xray", isXray],
+      ["tab-proof", isProof],
+    ]) {
+      const tabEl = document.getElementById(id);
+      tabEl.classList.toggle("active", active);
+      tabEl.setAttribute("aria-selected", String(active));
+    }
+
+    // Context-aware header & narrative strip
+    document.getElementById("stage-remote").classList.toggle("hidden", isProof);
+    document.getElementById("evidence-provenance").classList.toggle("hidden", !isProof);
+    document.getElementById("narrative-banner").classList.toggle("hidden", isProof);
+
     document.getElementById("view-live").classList.toggle("hidden", !isLive);
-    document.getElementById("view-proof").classList.toggle("hidden", isLive);
+    document.getElementById("view-xray").classList.toggle("hidden", !isXray);
+    document.getElementById("view-proof").classList.toggle("hidden", !isProof);
 
-    if (!isLive) {
+    if (isProof) {
       if (!evidenceData) {
-        evidenceData = await apiCall("/api/evidence");
+        await runLockedAction(async () => {
+          evidenceData = await apiCall("/api/evidence");
+        });
       }
       window.requestAnimationFrame(() => {
         renderProofView(evidenceData);
         resizeVisiblePlots();
       });
-    } else if (latestState) {
+    } else if (isXray && latestState) {
+      window.requestAnimationFrame(() => {
+        renderXrayView(latestState);
+        resizeVisiblePlots();
+      });
+    } else if (isLive && latestState) {
       window.requestAnimationFrame(() => {
         renderLiveCharts(latestState);
         resizeVisiblePlots();
@@ -1274,16 +2019,22 @@
 
   function resizeVisiblePlots() {
     if (typeof window.Plotly === "undefined") return;
-    const ids =
-      activeView === "live"
-        ? ["chart-queue-race", "chart-trust-gate"]
-        : [
-            "chart-proof-slope",
-            "chart-proof-recovery",
-            "chart-proof-fa",
-            "chart-proof-scaling",
-            "chart-proof-aci",
-          ];
+    let ids = [];
+    if (activeView === "live") {
+      ids = ["chart-queue-race", "chart-trust-gate"];
+    } else if (activeView === "xray") {
+      ids = ["chart-xray-forecasts", "chart-xray-errors", "chart-xray-horizon-aci"];
+    } else {
+      ids = [
+        "chart-proof-slope",
+        "chart-proof-recovery",
+        "chart-proof-fa",
+        ...(proofBottomLeftMode === "scaling"
+          ? ["chart-proof-scaling"]
+          : ["chart-proof-stress-inv", "chart-proof-stress-stale"]),
+        "chart-proof-aci",
+      ];
+    }
     for (const id of ids) {
       const node = document.getElementById(id);
       if (node && node.data) {
@@ -1297,102 +2048,129 @@
       setPlaying(!isPlaying, null);
     });
 
-    btnStep1.addEventListener("click", async () => {
+    btnStep1.addEventListener("click", () => {
       setPlaying(false);
-      highlightPresetPill("");
-      const state = await apiCall("/api/step", "POST", { steps: 1 });
-      renderState(state);
-    });
-
-    btnStep10.addEventListener("click", async () => {
-      setPlaying(false);
-      highlightPresetPill("");
-      const state = await apiCall("/api/step", "POST", { steps: 10 });
-      renderState(state);
-    });
-
-    btnShock.addEventListener("click", async () => {
-      const wasPlaying = isPlaying;
-      setPlaying(false);
-      highlightPresetPill("");
-      const targetZone = latestState ? latestState.focus_zone : 0;
-      const state = await apiCall("/api/inject", "POST", {
-        kind: "shock",
-        zone: targetZone,
-        factor: 5.0,
-        steps: 2,
-      });
-      renderState(state);
-      if (wasPlaying) {
-        setPlaying(true, null);
-      }
-    });
-
-    btnSpike.addEventListener("click", async () => {
-      const wasPlaying = isPlaying;
-      setPlaying(false);
-      highlightPresetPill("");
-      const targetZone = latestState ? latestState.focus_zone : 0;
-      const state = await apiCall("/api/inject", "POST", {
-        kind: "spike",
-        zone: targetZone,
-        factor: 4.0,
-        steps: 2,
-      });
-      renderState(state);
-      if (wasPlaying) {
-        setPlaying(true, null);
-      }
-    });
-
-    btnReset.addEventListener("click", async () => {
-      setPlaying(false);
-      highlightPresetPill("calm");
-      const state = await apiCall("/api/reset", "POST", { preset: "calm" });
-      renderState(state);
-    });
-
-    document.querySelectorAll(".pill-btn[data-preset]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const preset = btn.dataset.preset;
-        setPlaying(false);
-        highlightPresetPill(preset);
-        if (activeView !== "live") {
-          await switchView("live");
-        }
-        // Shock Demo jumps to t = 147 (3 steps pre-shock) and auto-plays 25 steps to t = 172!
-        if (preset === "shock_demo") {
-          const state = await apiCall("/api/preset", "POST", {
-            preset: "shock_demo",
-            playback: true,
-          });
-          renderState(state);
-          setPlaying(true, 172);
-        } else {
-          const state = await apiCall("/api/preset", "POST", {
-            preset,
-            playback: false,
-          });
-          renderState(state);
-        }
+      runLockedAction(async () => {
+        highlightPresetPill("");
+        const state = await apiCall("/api/step", "POST", { steps: 1 });
+        renderState(state);
       });
     });
 
-    selectBaseline.addEventListener("change", async () => {
+    btnStep10.addEventListener("click", () => {
+      setPlaying(false);
+      runLockedAction(async () => {
+        highlightPresetPill("");
+        const state = await apiCall("/api/step", "POST", { steps: 10 });
+        renderState(state);
+      });
+    });
+
+    btnShock.addEventListener("click", () => {
       const wasPlaying = isPlaying;
       const savedStop = autoPauseStep;
       setPlaying(false);
-      const state = await apiCall("/api/config", "POST", {
-        baseline: selectBaseline.value,
+      runLockedAction(async () => {
+        highlightPresetPill("");
+        const targetZone = latestState ? latestState.focus_zone : 0;
+        const state = await apiCall("/api/inject", "POST", {
+          kind: "shock",
+          zone: targetZone,
+          factor: 5.0,
+          steps: 2,
+        });
+        renderState(state);
+        if (wasPlaying && !state.done && (savedStop === null || state.step < savedStop)) {
+          setPlaying(true, savedStop);
+        }
       });
-      renderState(state);
-      if (wasPlaying) {
-        setPlaying(true, savedStop);
-      }
+    });
+
+    btnSpike.addEventListener("click", () => {
+      const wasPlaying = isPlaying;
+      const savedStop = autoPauseStep;
+      setPlaying(false);
+      runLockedAction(async () => {
+        highlightPresetPill("");
+        const targetZone = latestState ? latestState.focus_zone : 0;
+        const state = await apiCall("/api/inject", "POST", {
+          kind: "spike",
+          zone: targetZone,
+          factor: 4.0,
+          steps: 2,
+        });
+        renderState(state);
+        if (wasPlaying && !state.done && (savedStop === null || state.step < savedStop)) {
+          setPlaying(true, savedStop);
+        }
+      });
+    });
+
+    btnReset.addEventListener("click", () => {
+      setPlaying(false);
+      runLockedAction(async () => {
+        highlightPresetPill("calm");
+        const state = await apiCall("/api/reset", "POST", { preset: "calm" });
+        renderState(state);
+      });
+    });
+
+    document.querySelectorAll(".pill-btn[data-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const preset = btn.dataset.preset;
+        setPlaying(false);
+        runLockedAction(async () => {
+          highlightPresetPill(preset);
+          if (activeView === "proof") {
+            await switchView("live");
+          }
+          if (preset === "shock_demo") {
+            const state = await apiCall("/api/preset", "POST", {
+              preset: "shock_demo",
+              playback: true,
+            });
+            renderState(state);
+            setPlaying(true, 172);
+          } else {
+            const state = await apiCall("/api/preset", "POST", {
+              preset,
+              playback: false,
+            });
+            renderState(state);
+          }
+        });
+      });
+    });
+
+    selectBaseline.addEventListener("change", () => {
+      const wasPlaying = isPlaying;
+      const savedStop = autoPauseStep;
+      setPlaying(false);
+      runLockedAction(async () => {
+        const state = await apiCall("/api/config", "POST", {
+          baseline: selectBaseline.value,
+        });
+        renderState(state);
+        if (wasPlaying) {
+          setPlaying(true, savedStop);
+        }
+      });
     });
 
     document.getElementById("tab-live").addEventListener("click", () => switchView("live"));
+    document.getElementById("tab-xray").addEventListener("click", () => switchView("xray"));
     document.getElementById("tab-proof").addEventListener("click", () => switchView("proof"));
+
+    document.getElementById("btn-inspect-xray").addEventListener("click", () => switchView("xray"));
+    document.getElementById("btn-back-map").addEventListener("click", () => switchView("live"));
+
+    document.getElementById("btn-mode-scaling").addEventListener("click", () => {
+      updateProofBottomLeftMode("scaling");
+    });
+    document.getElementById("btn-mode-stress").addEventListener("click", () => {
+      updateProofBottomLeftMode("stress");
+    });
+
     window.addEventListener("resize", () => {
       window.requestAnimationFrame(resizeVisiblePlots);
     });
@@ -1400,18 +2178,18 @@
 
   async function init() {
     buildStaticGrid();
+    buildPersistentZoneNodes();
+    buildXraySelectors();
     bindControls();
     window.requestAnimationFrame(animateVehicles);
-    try {
+    await runLockedAction(async () => {
       const [state, ev] = await Promise.all([
         apiCall("/api/state"),
         apiCall("/api/evidence"),
       ]);
       evidenceData = ev;
       renderState(state);
-    } catch (err) {
-      console.error("Initialization error:", err);
-    }
+    });
   }
 
   init();

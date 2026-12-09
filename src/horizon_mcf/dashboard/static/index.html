@@ -3,61 +3,78 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>HORIZON-MCF · Mission Control (IITB × Optiver Finals)</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiI+PHJlY3Qgd2lkdGg9IjMyIiBoZWlnaHQ9IjMyIiByeD0iOCIgZmlsbD0iIzA3MEIxNCIvPjxjaXJjbGUgY3g9IjE2IiBjeT0iMTYiIHI9IjEwIiBmaWxsPSJub25lIiBzdHJva2U9IiMwMEU1RkYiIHN0cm9rZS13aWR0aD0iMy4yIi8+PGNpcmNsZSBjeD0iMTYiIGN5PSIxNiIgcj0iMy42IiBmaWxsPSIjMDBFNUZGIi8+PC9zdmc+">
+  <title>HORIZON-MCF · Trust-Gated Fleet Dispatch (IITB × Optiver Finals)</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiI+PHJlY3Qgd2lkdGg9IjMyIiBoZWlnaHQ9IjMyIiByeD0iOCIgZmlsbD0iIzA5MEIxMCIvPjxjaXJjbGUgY3g9IjE2IiBjeT0iMTYiIHI9IjEwIiBmaWxsPSJub25lIiBzdHJva2U9IiMzOEJERjgiIHN0cm9rZS13aWR0aD0iMy4yIi8+PGNpcmNsZSBjeD0iMTYiIGN5PSIxNiIgcj0iMy42IiBmaWxsPSIjMzhCREY4Ii8+PC9zdmc+">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
   <div class="app-shell">
-    <!-- Top Header Bar (56px, zero clutter) -->
+    <!-- Top Header Bar (56px, Context-Aware 3-Tab Mission Control) -->
     <header class="topbar">
       <div class="brand-group">
         <span class="brand-dot" aria-hidden="true"></span>
-        <span class="brand-name">HORIZON-MCF</span>
-        <span class="brand-tag">IITB × Optiver Finals</span>
+        <div class="brand-titles">
+          <span class="brand-name">HORIZON-MCF</span>
+          <span class="brand-subtitle">Trust-Gated Fleet Dispatch</span>
+        </div>
       </div>
 
-      <div class="stage-remote" role="toolbar" aria-label="Simulation Controls">
-        <div class="control-cluster">
-          <button id="btn-play" class="btn btn-play" type="button" title="Toggle live playback">
+      <!-- Guided Demo Story Controls (visible on Live Prototype & Trust X-Ray) -->
+      <div id="stage-remote" class="stage-remote" role="toolbar" aria-label="Simulation Controls">
+        <div class="control-cluster" aria-label="Playback Controls">
+          <button id="btn-play" class="btn btn-play" type="button" title="Toggle live simulation playback">
             <span id="play-icon">▸</span> <span id="play-label">Play</span>
           </button>
           <button id="btn-step-1" class="btn btn-ghost mono" type="button" title="Advance 1 step">+1</button>
           <button id="btn-step-10" class="btn btn-ghost mono" type="button" title="Advance 10 steps">+10</button>
-        </div>
-
-        <div class="control-cluster">
-          <button id="btn-shock" class="btn btn-shock" type="button" title="Inject 5× persistent demand shock on selected Focus Zone">
-            ⚡ 5× Shock
-          </button>
-          <button id="btn-spike" class="btn btn-spike" type="button" title="Inject 1-step 4× outlier spike on selected Focus Zone">
-            1-Step Spike
-          </button>
           <button id="btn-reset" class="btn btn-ghost" type="button" title="Reset to Calm steady state (t = 45)">
             Reset
           </button>
         </div>
 
-        <div class="preset-pills" role="group" aria-label="Stage Demo Presets">
-          <button class="pill-btn active" data-preset="calm" type="button">Calm</button>
-          <button class="pill-btn" data-preset="shock_demo" type="button">Shock Demo</button>
-          <button class="pill-btn" data-preset="spike_demo" type="button">Spike Check</button>
+        <span class="topbar-divider" aria-hidden="true"></span>
+
+        <div class="control-cluster" aria-label="Manual Demand Injection">
+          <button id="btn-shock" class="btn btn-shock" type="button" title="Inject 5× persistent demand shock on selected Focus Zone (capped at 5×)">
+            ⚡ Inject Shock
+          </button>
+          <button id="btn-spike" class="btn btn-spike" type="button" title="Inject 1-step 4× outlier spike on selected Focus Zone">
+            Inject Spike
+          </button>
+        </div>
+
+        <span class="topbar-divider" aria-hidden="true"></span>
+
+        <div class="preset-pills" role="group" aria-label="Guided Story Presets">
+          <button class="pill-btn active" data-preset="calm" type="button" title="Jump to Calm steady state (t = 45)">Calm</button>
+          <button class="pill-btn" data-preset="shock_demo" type="button" title="Auto-play smoothly across 5× shock onset (t = 147 → 172)">Auto Shock Demo</button>
+          <button class="pill-btn" data-preset="spike_demo" type="button" title="Inspect 1-step 5× outlier hysteresis (t = 104)">Spike Demo</button>
         </div>
 
         <div id="step-counter" class="step-counter mono">Step 45 / 400</div>
       </div>
 
+      <!-- Clean Evidence Provenance Pill (visible ONLY on Benchmark Evidence) -->
+      <div id="evidence-provenance" class="evidence-provenance hidden" aria-label="Benchmark Provenance">
+        <span class="provenance-dot" aria-hidden="true"></span>
+        <span class="mono">30 Held-Out Seeds (1000–1029) · Frozen Core @ <strong class="cyan-txt">52d3ff1</strong></span>
+      </div>
+
+      <!-- 3-Tab Navigation -->
       <div class="view-toggle" role="tablist" aria-label="Dashboard View">
         <button id="tab-live" class="tab-pill active" data-view="live" role="tab" aria-selected="true" type="button">
           Live Prototype
         </button>
+        <button id="tab-xray" class="tab-pill" data-view="xray" role="tab" aria-selected="false" type="button">
+          Trust X-Ray
+        </button>
         <button id="tab-proof" class="tab-pill" data-view="proof" role="tab" aria-selected="false" type="button">
-          30-Seed Proof
+          Benchmark Evidence
         </button>
       </div>
     </header>
 
-    <!-- 1-Line Plain-English Narrative Banner -->
+    <!-- 1-Line Plain-English Narrative Strip + Real-Time Fleet Load + Solver Latency -->
     <section id="narrative-banner" class="narrative-banner" aria-live="polite">
       <div class="narrative-left">
         <span id="narrative-dot" class="narrative-dot emerald"></span>
@@ -66,11 +83,16 @@
           Initializing lockstep HORIZON-MCF simulator…
         </p>
       </div>
-      <div id="decision-chip" class="decision-chip mono">OR-Tools MCF · 1.1 ms</div>
+      <div class="narrative-right">
+        <span id="fleet-load-pill" class="meta-pill pill-emerald mono" title="Citywide step demand vs. physical fleet service capacity">
+          Fleet Load: 54% (30 req / 56 vans)
+        </span>
+        <div id="decision-chip" class="decision-chip mono">OR-Tools MCF · 1.10 ms</div>
+      </div>
     </section>
 
-    <!-- VIEW 1: Live Prototype (56% City Map | 44% Stacked Cards) -->
-    <main id="view-live" class="workspace-live">
+    <!-- TAB 1: Live Prototype (56% City Map | 44% Stacked Cards) -->
+    <main id="view-live" class="workspace-live" aria-label="Live Prototype">
       <!-- Left Column (56%): Animated 2D SVG City Fleet & Earned-Horizon Map -->
       <section class="card map-card" aria-label="Live City Fleet and Earned-Horizon Map">
         <div class="card-header">
@@ -79,37 +101,37 @@
           </div>
           <div class="card-meta">
             <span id="map-top-route-badge" class="meta-pill pill-route mono hidden"></span>
-            <span id="map-routes-badge" class="meta-pill pill-slate mono">0 active routes</span>
-            <span id="map-focus-badge" class="meta-pill pill-cyan mono">Focus: Zone Z0</span>
+            <span id="map-routes-badge" class="meta-pill pill-slate mono">Fleet balanced</span>
+            <span id="map-focus-badge" class="meta-pill pill-cyan mono">Focus: Z0</span>
           </div>
         </div>
 
-        <div class="svg-stage-wrap">
+        <div id="svg-stage-wrap" class="svg-stage-wrap">
           <svg id="city-map" viewBox="0 0 760 520" preserveAspectRatio="xMidYMid meet" role="img" aria-label="8-Zone City Fleet Dispatch Topology">
             <defs>
-              <filter id="glow-cyan" x="-35%" y="-35%" width="170%" height="170%">
-                <feGaussianBlur stdDeviation="3.2" result="blur" />
+              <filter id="glow-cyan" x="-25%" y="-25%" width="150%" height="150%">
+                <feGaussianBlur stdDeviation="1.6" result="blur" />
                 <feMerge>
                   <feMergeNode in="blur" />
                   <feMergeNode in="SourceGraphic" />
                 </feMerge>
               </filter>
-              <filter id="glow-crimson" x="-35%" y="-35%" width="170%" height="170%">
-                <feGaussianBlur stdDeviation="3.6" result="blur" />
+              <filter id="glow-crimson" x="-25%" y="-25%" width="150%" height="150%">
+                <feGaussianBlur stdDeviation="1.8" result="blur" />
                 <feMerge>
                   <feMergeNode in="blur" />
                   <feMergeNode in="SourceGraphic" />
                 </feMerge>
               </filter>
               <marker id="mcf-arrow" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
-                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#00E5FF" />
+                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#38BDF8" />
               </marker>
             </defs>
 
             <!-- Subtle Coordinate Grid & Ring -->
             <g id="svg-grid" class="svg-grid"></g>
 
-            <!-- Curved MCF Dispatch Arrows -->
+            <!-- Curved MCF Dispatch Arrows (with hover hit targets & tooltips) -->
             <g id="svg-transfers"></g>
 
             <!-- 60fps Animated Vehicle Dots -->
@@ -117,20 +139,23 @@
 
             <!-- Central Fleet Hub -->
             <g id="svg-hub" transform="translate(380, 252)">
-              <circle r="61" fill="none" stroke="rgba(0, 229, 255, 0.17)" stroke-width="1.2" stroke-dasharray="3 4" />
-              <circle r="54" fill="#0A1222" stroke="#1E293B" stroke-width="1.6" />
+              <circle r="61" fill="none" stroke="rgba(56, 189, 248, 0.22)" stroke-width="1.2" stroke-dasharray="3 4" />
+              <circle r="54" fill="#11151E" stroke="rgba(255, 255, 255, 0.12)" stroke-width="1.5" />
               <text y="-22" text-anchor="middle" class="hub-kicker">FLEET HUB</text>
               <text id="hub-idle-total" y="2" text-anchor="middle" class="hub-main mono">56 / 56</text>
               <text y="18" text-anchor="middle" class="hub-sub">idle / total</text>
               <text id="hub-transit" y="34" text-anchor="middle" class="hub-transit mono">0 in transit</text>
             </g>
 
-            <!-- Largest Active Flow Callout -->
+            <!-- Flow Callout Layer -->
             <g id="svg-flow-callout"></g>
 
             <!-- 8 Interactive Zone Nodes with 5-Segment Trust Rings -->
             <g id="svg-zones"></g>
           </svg>
+
+          <!-- Floating HUD Tooltip for Curved MCF Dispatch Arrows -->
+          <div id="map-tooltip" class="map-tooltip mono hidden" role="tooltip"></div>
         </div>
 
         <footer class="map-footer">
@@ -141,10 +166,10 @@
             <span><i class="dot-swatch amber"></i> Busy</span>
             <span><i class="dot-swatch crimson"></i> Shocked</span>
             <span class="sep">·</span>
-            <span class="cyan-txt">→ Live MCF Van Dispatch</span>
+            <span class="cyan-txt">→ Hover Arrow for OR-Tools MCF Route</span>
           </div>
           <div class="map-hint">
-            Click any zone to inspect it, then press <strong>⚡ 5× Shock</strong> to test live.
+            Click any zone to focus it, press <strong>⚡ Inject Shock</strong> to test live, or open <strong>Trust X-Ray</strong> for full math trace.
           </div>
         </footer>
       </section>
@@ -173,10 +198,10 @@
             <div class="kpi-tile">
               <div class="kpi-label">Orders Served</div>
               <div class="kpi-main-row">
-                <span id="kpi-served-val" class="kpi-value mono">99.9%</span>
-                <span id="kpi-served-delta" class="kpi-delta delta-good mono">+0.4%</span>
+                <span id="kpi-served-val" class="kpi-value mono">99.90%</span>
+                <span id="kpi-served-delta" class="kpi-delta delta-good mono">+0.40%</span>
               </div>
-              <div id="kpi-served-sub" class="kpi-sub mono">vs 99.5% rival</div>
+              <div id="kpi-served-sub" class="kpi-sub mono">vs 99.50% PropGreedy</div>
             </div>
 
             <div class="kpi-tile kpi-tile-hero">
@@ -185,7 +210,7 @@
                 <span id="kpi-queue-val" class="kpi-value cyan-txt mono">3 req</span>
                 <span id="kpi-queue-delta" class="kpi-delta delta-good mono">-7 queue</span>
               </div>
-              <div id="kpi-queue-sub" class="kpi-sub mono">vs 10 req rival</div>
+              <div id="kpi-queue-sub" class="kpi-sub mono">vs 10 req PropGreedy</div>
             </div>
 
             <div class="kpi-tile">
@@ -194,7 +219,7 @@
                 <span id="kpi-fair-val" class="kpi-value mono">0.972</span>
                 <span id="kpi-fair-delta" class="kpi-delta delta-good mono">+0.048</span>
               </div>
-              <div id="kpi-fair-sub" class="kpi-sub mono">vs 0.924 rival</div>
+              <div id="kpi-fair-sub" class="kpi-sub mono">vs 0.924 PropGreedy</div>
             </div>
           </div>
 
@@ -212,10 +237,13 @@
             <div class="card-meta">
               <span id="gate-h-badge" class="meta-pill pill-cyan mono">H = 5 / 5</span>
               <span id="gate-cal-badge" class="meta-pill pill-emerald mono">Calibration: ACTIVE</span>
+              <button id="btn-inspect-xray" class="btn-inspect-xray" type="button" title="Open 4-panel Trust X-Ray focused on this zone">
+                Inspect in Trust X-Ray →
+              </button>
             </div>
           </div>
 
-          <!-- 5-Block Contiguous Prefix Cutoff Ladder -->
+          <!-- 5-Block Self-Explanatory Contiguous Prefix Cutoff Ladder -->
           <div id="trust-ladder" class="trust-ladder" role="list" aria-label="Per-lead horizon trust cutoff ladder"></div>
 
           <!-- Compact Demand vs Forecast & Earned Horizon H(t) Dual Plot -->
@@ -226,16 +254,99 @@
       </div>
     </main>
 
-    <!-- VIEW 2: 30-Seed Proof (Executive Q&A Backup — Zero Raw Tables) -->
-    <main id="view-proof" class="workspace-proof hidden" aria-label="30-Seed Benchmark Proof">
+    <!-- TAB 2: Trust X-Ray (4-Panel Technical Deep-Dive on 1080p) -->
+    <main id="view-xray" class="workspace-xray hidden" aria-label="Trust X-Ray Technical Deep-Dive">
+      <!-- Top Compact Selector Bar -->
+      <div class="xray-toolbar">
+        <div class="xray-toolbar-left">
+          <button id="btn-back-map" class="btn btn-ghost btn-compact" type="button">
+            ← Back to City Map
+          </button>
+          <span id="xray-zone-status" class="meta-pill pill-cyan mono">Zone Z0 · H = 5 / 5 · Calibration ACTIVE</span>
+        </div>
+
+        <div class="xray-toolbar-center">
+          <span class="selector-label">Focus Zone</span>
+          <div id="xray-zone-pills" class="seg-pills mono" role="group" aria-label="Select Zone Z0 to Z7"></div>
+        </div>
+
+        <div class="xray-toolbar-right">
+          <span class="selector-label">Detector Lead</span>
+          <div id="xray-lead-pills" class="seg-pills mono" role="group" aria-label="Select Forecast Lead h=1 to h=5"></div>
+        </div>
+      </div>
+
+      <!-- 4-Panel 2×2 Grid -->
+      <div class="xray-grid">
+        <!-- Panel 1 (Top-Left): Multi-Lead Forecasts & Cold-Start Trust (D6) -->
+        <section class="card xray-card" aria-label="Multi-Lead Forecasts and Cold-Start Trust">
+          <div class="card-header">
+            <div class="card-title-group">
+              <h2 class="card-title">Multi-Lead Forecasts &amp; Cold-Start Trust <span class="muted-tag mono">D6</span></h2>
+            </div>
+            <span id="xray-coldstart-badge" class="meta-pill pill-cyan mono">H(0) = 0 → Earned H = 5 / 5</span>
+          </div>
+          <div id="xray-coldstart-strip" class="coldstart-strip mono" aria-label="Per-lead matured residuals"></div>
+          <div class="chart-box">
+            <div id="chart-xray-forecasts" class="plotly-fill"></div>
+          </div>
+        </section>
+
+        <!-- Panel 2 (Top-Right): Normalized Error vs Rolling P99 & 3× Trip Threshold -->
+        <section class="card xray-card" aria-label="Normalized Error versus Rolling P99 and 3x Trip Threshold">
+          <div class="card-header">
+            <div class="card-title-group">
+              <h2 class="card-title">Normalized Error vs. Rolling P99 &amp; 3× Trip</h2>
+            </div>
+            <span id="xray-error-badge" class="meta-pill pill-emerald mono">Lead h = 1 · Window ACTIVE</span>
+          </div>
+          <div class="chart-box">
+            <div id="chart-xray-errors" class="plotly-fill"></div>
+          </div>
+        </section>
+
+        <!-- Panel 3 (Bottom-Left): Lag-by-Lag Horizon Recovery & ACI Safety Buffer -->
+        <section class="card xray-card" aria-label="Lag-by-Lag Horizon Recovery and ACI Safety Buffer">
+          <div class="card-header">
+            <div class="card-title-group">
+              <h2 class="card-title">Lag-by-Lag Horizon Recovery &amp; ACI Safety Buffer</h2>
+            </div>
+            <span id="xray-aci-badge" class="meta-pill pill-emerald mono">Target: 90% empirical coverage</span>
+          </div>
+          <div class="chart-box">
+            <div id="chart-xray-horizon-aci" class="plotly-fill"></div>
+          </div>
+        </section>
+
+        <!-- Panel 4 (Bottom-Right): Explain This Decision Live Pipeline Trace (D2, D4, D5) -->
+        <section class="card xray-card trace-card" aria-label="Explain This Decision Live Pipeline Trace">
+          <div class="card-header">
+            <div class="card-title-group">
+              <h2 class="card-title">Explain This Decision · Live Pipeline Trace <span class="muted-tag mono">D2 · D4 · D5</span></h2>
+            </div>
+            <span id="xray-trace-badge" class="meta-pill pill-slate mono">Step 45 · Zone Z0</span>
+          </div>
+          <div class="trace-body">
+            <div id="xray-trace-steps" class="trace-steps" role="list" aria-label="5-stage mathematical decision trace"></div>
+            <div id="xray-trace-explain" class="trace-explain-box" aria-live="polite"></div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <!-- TAB 3: Benchmark Evidence (Locked 30-Seed Proof + Adversarial Stress Switcher) -->
+    <main id="view-proof" class="workspace-proof hidden" aria-label="Benchmark Evidence">
       <div id="proof-headlines" class="proof-headlines"></div>
 
       <div class="proof-grid">
-        <!-- 1) Shock Queue Growth -->
+        <!-- 1) Shock Queue Growth + ProportionalMCF Ablation -->
         <section class="card proof-card">
           <div class="card-header">
-            <h2 class="card-title">Shock Queue Growth (30 Held-Out Seeds)</h2>
-            <span id="badge-proof-slope" class="meta-pill pill-emerald mono">11.2× Lower vs Greedy · 7.8× vs PropMCF</span>
+            <div class="card-title-stack">
+              <h2 class="card-title">Shock Queue Growth · <span class="cyan-txt">ProportionalMCF</span> Ablation</h2>
+              <span class="card-subtitle">Same OR-Tools router · Stage 1 cuts shock queue slope 7.8×</span>
+            </div>
+            <span id="badge-proof-slope" class="meta-pill pill-emerald mono">7.8× vs PropMCF · 11.2× vs Greedy</span>
           </div>
           <div class="chart-box">
             <div id="chart-proof-slope" class="plotly-fill"></div>
@@ -246,7 +357,7 @@
         <section class="card proof-card">
           <div class="card-header">
             <h2 class="card-title">Shock Recovery &amp; 5k-Step False Alarms</h2>
-            <span id="badge-proof-rec" class="meta-pill pill-cyan mono">70% Recovery · 5.07× Fewer False Alarms</span>
+            <span id="badge-proof-rec" class="meta-pill pill-cyan mono">70% Recovery · 5.06× Fewer False Alarms</span>
           </div>
           <div class="split-charts">
             <div id="chart-proof-recovery" class="plotly-half"></div>
@@ -254,14 +365,25 @@
           </div>
         </section>
 
-        <!-- 3) Real-Time City Scaling (N = 8..100) -->
+        <!-- 3) Real-Time Scaling (N=8..100) | Adversarial Stress (Seeds 2000–2014) -->
         <section class="card proof-card">
           <div class="card-header">
-            <h2 class="card-title">Real-Time City Scaling (N = 8..100 Zones)</h2>
+            <div class="mode-switcher" role="group" aria-label="Scaling or Adversarial Stress View">
+              <button id="btn-mode-scaling" class="mode-pill active" data-proof-mode="scaling" type="button">
+                Real-Time Scaling (N=8..100)
+              </button>
+              <button id="btn-mode-stress" class="mode-pill" data-proof-mode="stress" type="button">
+                Adversarial Stress (Seeds 2000–2014)
+              </button>
+            </div>
             <span id="badge-proof-scale" class="meta-pill pill-emerald mono">0 Conservation Violations</span>
           </div>
-          <div class="chart-box">
+          <div id="wrap-proof-scaling" class="chart-box">
             <div id="chart-proof-scaling" class="plotly-fill"></div>
+          </div>
+          <div id="wrap-proof-stress" class="split-charts hidden">
+            <div id="chart-proof-stress-inv" class="plotly-half"></div>
+            <div id="chart-proof-stress-stale" class="plotly-half"></div>
           </div>
         </section>
 
@@ -288,14 +410,14 @@
       </div>
     </main>
 
-    <!-- Minimal Bottom Status Strip (28px) -->
+    <!-- Bottom Status & Reproducibility Strip (28px) -->
     <footer class="status-strip mono">
       <div class="status-left">
         <span class="status-ok">● SYSTEM READY</span>
         <span class="status-sep">·</span>
-        <span>CORE FROZEN @ <strong class="cyan-txt">52d3ff1</strong></span>
+        <span id="footer-repro-note">Validation: 0–9 · Held-Out Test: 1000–1029 · Stress: 2000–2014 · Core Frozen @ <strong class="cyan-txt">52d3ff1</strong></span>
         <span class="status-sep">·</span>
-        <span>100% OFFLINE LOCALHOST</span>
+        <span>100% OFFLINE</span>
         <span class="status-sep">·</span>
         <span class="status-ok">0 CONSERVATION VIOLATIONS</span>
       </div>

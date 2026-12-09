@@ -13,11 +13,11 @@ HORIZON-MCF forecasts demand and reallocates idle vehicles across a city. It adj
 
 The PettingZoo simulator has eight to ten zones, one- to four-step nominal transit times, and noisy Poisson demand. Compound scenarios also sample one-step transit delays. Policies consume `FleetObservation`. Trusted evaluators can read the ground-truth snapshot through `current_state` or `step_dispatch()`.
 
-Stage 3 Residual PPO and NYC Taxi replay are deferred future work under D7. [Frozen design decisions](docs/decisions.md)
+Stage 3 Residual PPO and NYC Taxi replay were intentionally deferred under D7 as disciplined scope, schedule, and runtime-stability decisions so Finals engineering focused strictly on locked 30-seed Stage 1–2 validation, controlled ablations, and deterministic offline reliability. [Frozen design decisions](docs/decisions.md)
 
 ## Locked 30-seed Finals evidence
 
-The held-out protocol uses core commit `52d3ff1` and `TEST_SEEDS = 1000..1029` across six pre-registered scenarios. The table reports paired episode fulfilment against ProportionalGreedy from a replay of the frozen checkout. Wins count strict improvements. The p-values are from the two-sided paired Wilcoxon signed-rank test.
+The held-out protocol freezes the core tree at commit `52d3ff1` and evaluates `TEST_SEEDS = 1000..1029` across six pre-registered scenarios (**178/180 paired seed wins vs. ProportionalGreedy, 98.9%**). Provenance note: `finals_long_run_30seed/raw_episodes.csv` (and the supplementary scalability/stress CSVs) record `git_commit=1b4f55a`, which has a completely empty core diff against `52d3ff1` (`git diff --exit-code 52d3ff1..1b4f55a -- src/horizon_mcf/contracts.py src/horizon_mcf/simulator src/horizon_mcf/forecasting src/horizon_mcf/allocator src/horizon_mcf/runner`), confirming byte-identical frozen-core execution across all locked results. The table reports paired episode fulfilment against ProportionalGreedy from the frozen checkout. Wins count strict improvements, and p-values are two-sided unadjusted paired Wilcoxon signed-rank tests.
 
 | Scenario | HORIZON-MCF wins | Wilcoxon p |
 |---|---:|---:|
@@ -53,7 +53,7 @@ pytest -v
 Verify the frozen core and select each phase’s Fixed-H comparator using validation seeds `0..9`. The second command runs all six held-out scenarios and writes a fresh reproduction.
 
 ```bash
-git diff --exit-code 52d3ff1 -- src/horizon_mcf/
+git diff --exit-code 52d3ff1 -- src/horizon_mcf/contracts.py src/horizon_mcf/simulator src/horizon_mcf/forecasting src/horizon_mcf/allocator src/horizon_mcf/runner
 python scripts/run_benchmarks.py --split validation \
   --controllers Fixed-H0 Fixed-H1 Fixed-H2 Fixed-H3 Fixed-H4 Fixed-H5 \
   --no-plots --output experiments/results/finals_validation
@@ -82,37 +82,20 @@ python scripts/run_stress_analysis.py --output experiments/results/stress_analys
 
 The output directory contains `stress_results.csv`, `stress_summary.md`, and a 300-DPI `stress_comparison.png`. On the stale-forecast run the gate reached $H=0$ within ten steps on all 15 seeds. HORIZON-MCF and Fixed-H5 both recovered on 0 of 15 seeds, with post-shock fulfilment of 99.5606% and 99.6623%, respectively.
 
-## Offline Streamlit dashboard
+## Offline FastAPI Mission-Control Demo
 
-Install Streamlit and generate the reports before going offline. The following launcher builds a temporary dashboard that opens the saved tables and plots from disk. Run it from the repository root and open `http://127.0.0.1:8501`.
+After running `python -m pip install -r requirements.txt` (and `python -m pip install -e .`), launch the 100% offline FastAPI Mission-Control web app from the repository root:
 
 ```bash
-python -m pip install -c requirements.txt "streamlit==1.41.1" "pyarrow==18.1.0"
-dashboard_dir=$(mktemp -d)
-cat > "$dashboard_dir/dashboard.py" <<'PY'
-from pathlib import Path
-
-import pandas as pd
-import streamlit as st
-
-st.set_page_config(page_title="HORIZON-MCF evidence", layout="wide")
-st.title("HORIZON-MCF evidence")
-reports = {
-    "Held-out Finals": ("finals_reproduction", "raw_episodes.csv", "plots"),
-    "Scalability": ("scalability", "scalability_results.csv", "."),
-    "Supplementary stress": ("stress_analysis", "stress_results.csv", "."),
-}
-directory, csv_name, plot_directory = reports[st.selectbox("Report", list(reports))]
-report = Path("experiments/results") / directory
-if (report / csv_name).is_file():
-    st.dataframe(pd.read_csv(report / csv_name), hide_index=True)
-    for plot in sorted((report / plot_directory).glob("*.png")):
-        st.image(str(plot))
-else:
-    st.info("Generate this report from the repository root to view it here.")
-PY
-python -m streamlit run "$dashboard_dir/dashboard.py" \
-  --server.address=127.0.0.1 --server.headless=true --browser.gatherUsageStats=false
+python scripts/run_demo.py
 ```
+
+For headless environments or custom ports without auto-opening a browser tab:
+
+```bash
+python scripts/run_demo.py --no-browser --port 8000
+```
+
+Open `http://127.0.0.1:8000` locally. All assets—including `plotly.min.js` served directly from the installed Python `plotly` package and the inline SVG favicon—run 100% offline with zero external network requests across three views: **Live Prototype**, **Trust X-Ray**, and **Benchmark Evidence**.
 
 See the [project status ledger](PROJECT_CONTEXT.md) for module owners and evaluation status.
