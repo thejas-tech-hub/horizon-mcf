@@ -71,6 +71,14 @@ _PRESET_ALIASES: dict[str, str] = {
     "outlier_honest": "spike_demo",
 }
 
+# Guided 4-beat story entry points: (scenario, seed, target_step).
+_STORY_PRESETS: dict[str, tuple[str, int, int]] = {
+    "story_calm": ("shock", 42, 45),
+    "story_shock": ("shock", 42, 148),
+    "story_reroute": ("shock", 42, 152),
+    "story_spike": ("false_alarm", 42, 100),
+}
+
 _PHASE_LABELS: dict[str, str] = {
     "calm": "Calm Steady-State",
     "shock_onset": "5× Shock Onset",
@@ -307,18 +315,28 @@ class LiveDemoSession:
             self.step(saved_steps)
 
     def jump_to_preset(self, preset: str, *, playback: bool = False) -> None:
-        """Jump to a Finals demo preset ('calm', 'shock_demo', or 'spike_demo').
+        """Jump to a Finals demo preset ('calm', 'shock_demo', 'spike_demo') or guided story beat.
 
         When ``preset == 'shock_demo'`` and ``playback=True``, jumps to ``t = 147``
-        (3 steps before the ``t = 150`` shock) so live UI playback shows the
-        calm-to-shock transition in real time.
+        (3 steps before the ``t = 150`` shock). When ``preset == 'spike_demo'`` and
+        ``playback=True``, jumps to ``t = 100`` so live UI playback steps across the
+        1-step outlier burst in real time.
         """
+        if preset in _STORY_PRESETS:
+            scen, preset_seed, target_step = _STORY_PRESETS[preset]
+            self.focus_zone = 0
+            self.reset(scenario=scen, baseline=self.baseline, seed=preset_seed, prestep=0)
+            self.step(target_step)
+            return
+
         canonical = _PRESET_ALIASES.get(preset, preset)
         if canonical not in DEMO_PRESETS:
             raise ValueError(f"Unknown preset {preset!r}; choose from {tuple(DEMO_PRESETS)}")
         scen, preset_seed, target_step = DEMO_PRESETS[canonical]
         if canonical == "shock_demo" and playback:
             target_step = 147
+        elif canonical == "spike_demo" and playback:
+            target_step = 100
         self.focus_zone = 0
         self.reset(scenario=scen, baseline=self.baseline, seed=preset_seed, prestep=0)
         self.step(target_step)

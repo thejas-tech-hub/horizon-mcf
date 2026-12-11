@@ -1,12 +1,15 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>HORIZON-MCF · Trust-Gated Fleet Dispatch (IITB × Optiver Finals)</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiI+PHJlY3Qgd2lkdGg9IjMyIiBoZWlnaHQ9IjMyIiByeD0iOCIgZmlsbD0iIzA5MEIxMCIvPjxjaXJjbGUgY3g9IjE2IiBjeT0iMTYiIHI9IjEwIiBmaWxsPSJub25lIiBzdHJva2U9IiMzOEJERjgiIHN0cm9rZS13aWR0aD0iMy4yIi8+PGNpcmNsZSBjeD0iMTYiIGN5PSIxNiIgcj0iMy42IiBmaWxsPSIjMzhCREY4Ii8+PC9zdmc+">
+  <link rel="icon" type="image/svg+xml"
+    href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiI+PHJlY3Qgd2lkdGg9IjMyIiBoZWlnaHQ9IjMyIiByeD0iOCIgZmlsbD0iIzA5MEIxMCIvPjxjaXJjbGUgY3g9IjE2IiBjeT0iMTYiIHI9IjEwIiBmaWxsPSJub25lIiBzdHJva2U9IiMzOEJERjgiIHN0cm9rZS13aWR0aD0iMy4yIi8+PGNpcmNsZSBjeD0iMTYiIGN5PSIxNiIgcj0iMy42IiBmaWxsPSIjMzhCREY4Ii8+PC9zdmc+">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
+
 <body>
   <div class="app-shell">
     <!-- Top Header Bar (56px, Context-Aware 3-Tab Mission Control) -->
@@ -19,14 +22,19 @@
         </div>
       </div>
 
-      <!-- Guided Demo Story Controls (visible on Live Prototype & Trust X-Ray) -->
+      <!-- Simulation & Manual Judge Test Controls (visible on Live Prototype & Trust X-Ray) -->
       <div id="stage-remote" class="stage-remote" role="toolbar" aria-label="Simulation Controls">
         <div class="control-cluster" aria-label="Playback Controls">
           <button id="btn-play" class="btn btn-play" type="button" title="Toggle live simulation playback">
             <span id="play-icon">▸</span> <span id="play-label">Play</span>
           </button>
+          <div id="speed-pills" class="speed-pills mono" role="group" aria-label="Playback Speed">
+            <button class="speed-pill active" data-speed="0.5" type="button"
+              title="Readable slow-motion pace (~880 ms / step)">0.5×</button>
+            <button class="speed-pill" data-speed="1" type="button" title="Standard pace (~450 ms / step)">1×</button>
+            <button class="speed-pill" data-speed="2" type="button" title="Fast pace (~200 ms / step)">2×</button>
+          </div>
           <button id="btn-step-1" class="btn btn-ghost mono" type="button" title="Advance 1 step">+1</button>
-          <button id="btn-step-10" class="btn btn-ghost mono" type="button" title="Advance 10 steps">+10</button>
           <button id="btn-reset" class="btn btn-ghost" type="button" title="Reset to Calm steady state (t = 45)">
             Reset
           </button>
@@ -35,20 +43,14 @@
         <span class="topbar-divider" aria-hidden="true"></span>
 
         <div class="control-cluster" aria-label="Manual Demand Injection">
-          <button id="btn-shock" class="btn btn-shock" type="button" title="Inject 5× persistent demand shock on selected Focus Zone (capped at 5×)">
+          <button id="btn-shock" class="btn btn-shock" type="button"
+            title="Inject 5× persistent demand shock on selected Focus Zone (capped at 5×)">
             ⚡ Inject Shock
           </button>
-          <button id="btn-spike" class="btn btn-spike" type="button" title="Inject 1-step 4× outlier spike on selected Focus Zone">
+          <button id="btn-spike" class="btn btn-spike" type="button"
+            title="Inject 1-step 4× outlier spike on selected Focus Zone">
             Inject Spike
           </button>
-        </div>
-
-        <span class="topbar-divider" aria-hidden="true"></span>
-
-        <div class="preset-pills" role="group" aria-label="Guided Story Presets">
-          <button class="pill-btn active" data-preset="calm" type="button" title="Jump to Calm steady state (t = 45)">Calm</button>
-          <button class="pill-btn" data-preset="shock_demo" type="button" title="Auto-play smoothly across 5× shock onset (t = 147 → 172)">Auto Shock Demo</button>
-          <button class="pill-btn" data-preset="spike_demo" type="button" title="Inspect 1-step 5× outlier hysteresis (t = 104)">Spike Demo</button>
         </div>
 
         <div id="step-counter" class="step-counter mono">Step 45 / 400</div>
@@ -57,7 +59,8 @@
       <!-- Clean Evidence Provenance Pill (visible ONLY on Benchmark Evidence) -->
       <div id="evidence-provenance" class="evidence-provenance hidden" aria-label="Benchmark Provenance">
         <span class="provenance-dot" aria-hidden="true"></span>
-        <span class="mono">30 Held-Out Seeds (1000–1029) · Frozen Core @ <strong class="cyan-txt">52d3ff1</strong></span>
+        <span class="mono">30 Held-Out Seeds (1000–1029) · Frozen Core @ <strong
+            class="cyan-txt">52d3ff1</strong></span>
       </div>
 
       <!-- 3-Tab Navigation -->
@@ -74,17 +77,37 @@
       </div>
     </header>
 
-    <!-- 1-Line Plain-English Narrative Strip + Real-Time Fleet Load + Solver Latency -->
+    <!-- Guided 4-Beat Story Strip + 1-Line Plain-English Takeaway + Real-Time Fleet Load & Solver Latency -->
     <section id="narrative-banner" class="narrative-banner" aria-live="polite">
-      <div class="narrative-left">
+      <div id="story-controls" class="story-controls" aria-label="Guided Story Walkthrough">
+        <div class="story-pills" role="group" aria-label="Guided 60-Second Story">
+          <button class="story-pill active" data-beat="1" type="button"
+            title="Step 1 (t = 45): Earned trust balances 56 vans in calm steady state while isolating routine local noise on Z4">1. Calm</button>
+          <button class="story-pill" data-beat="2" type="button"
+            title="Step 2 (t = 148 → 152): Watch 5× shock trip Z0 H=5→1 (cutting h=2..5) and freeze calibration">2. Shock &amp; Cutoff</button>
+          <button class="story-pill" data-beat="3" type="button"
+            title="Step 3 (t = 152 → 170): Watch OR-Tools MCF reroute vans and hold waiting queue flat">3. Reroute &amp; Win</button>
+          <button class="story-pill" data-beat="4" type="button"
+            title="Step 4 (t = 100 → 106): Watch 2-of-3 hysteresis absorb an isolated 1-step spike">4. Spike Check</button>
+        </div>
+        <button id="btn-story-next" class="btn-story-next" type="button"
+          title="Advance to Step 2: 5× Shock &amp; Cutoff">
+          Next Step →
+        </button>
+      </div>
+
+      <div class="narrative-center">
         <span id="narrative-dot" class="narrative-dot emerald"></span>
-        <span id="phase-badge" class="phase-badge phase-emerald mono">CALM STEADY-STATE</span>
+        <span id="phase-badge" class="phase-badge phase-emerald mono hidden">CALM STEADY-STATE</span>
         <p id="narrative-text" class="narrative-text">
-          Initializing lockstep HORIZON-MCF simulator…
+          Step 1 — Calm City: Earned trust balances 56 vans with near-zero waiting queues while automatically isolating
+          routine local noise on Z4.
         </p>
       </div>
+
       <div class="narrative-right">
-        <span id="fleet-load-pill" class="meta-pill pill-emerald mono" title="Citywide step demand vs. physical fleet service capacity">
+        <span id="fleet-load-pill" class="meta-pill pill-emerald mono"
+          title="Citywide step demand vs. physical fleet service capacity">
           Fleet Load: 54% (30 req / 56 vans)
         </span>
         <div id="decision-chip" class="decision-chip mono">OR-Tools MCF · 1.10 ms</div>
@@ -94,7 +117,8 @@
     <!-- TAB 1: Live Prototype (56% City Map | 44% Stacked Cards) -->
     <main id="view-live" class="workspace-live" aria-label="Live Prototype">
       <!-- Left Column (56%): Animated 2D SVG City Fleet & Earned-Horizon Map -->
-      <section class="card map-card" aria-label="Live City Fleet and Earned-Horizon Map">
+      <section id="card-city-map" class="card map-card story-spotlight"
+        aria-label="Live City Fleet and Earned-Horizon Map">
         <div class="card-header">
           <div class="card-title-group">
             <h2 class="card-title">Live City Fleet &amp; Earned-Horizon Map</h2>
@@ -107,7 +131,8 @@
         </div>
 
         <div id="svg-stage-wrap" class="svg-stage-wrap">
-          <svg id="city-map" viewBox="0 0 760 520" preserveAspectRatio="xMidYMid meet" role="img" aria-label="8-Zone City Fleet Dispatch Topology">
+          <svg id="city-map" viewBox="0 0 760 520" preserveAspectRatio="xMidYMid meet" role="img"
+            aria-label="8-Zone City Fleet Dispatch Topology">
             <defs>
               <filter id="glow-cyan" x="-25%" y="-25%" width="150%" height="150%">
                 <feGaussianBlur stdDeviation="1.6" result="blur" />
@@ -123,7 +148,8 @@
                   <feMergeNode in="SourceGraphic" />
                 </feMerge>
               </filter>
-              <marker id="mcf-arrow" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+              <marker id="mcf-arrow" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="5.5" markerHeight="5.5"
+                orient="auto-start-reverse">
                 <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#38BDF8" />
               </marker>
             </defs>
@@ -169,7 +195,8 @@
             <span class="cyan-txt">→ Hover Arrow for OR-Tools MCF Route</span>
           </div>
           <div class="map-hint">
-            Click any zone to focus it, press <strong>⚡ Inject Shock</strong> to test live, or open <strong>Trust X-Ray</strong> for full math trace.
+            Click any zone to focus it, press <strong>⚡ Inject Shock</strong> to test live, or open <strong>Trust
+              X-Ray</strong> for full math trace.
           </div>
         </footer>
       </section>
@@ -177,7 +204,7 @@
       <!-- Right Column (44%): 2 Balanced Stacked Cards -->
       <div class="right-stack">
         <!-- Top-Right Card: Live Race -->
-        <section class="card race-card" aria-label="Live Head-to-Head Race">
+        <section id="card-live-race" class="card race-card" aria-label="Live Head-to-Head Race">
           <div class="card-header">
             <div class="card-title-group">
               <h2 class="card-title">Live Race: <span class="cyan-txt">HORIZON-MCF</span></h2>
@@ -204,7 +231,7 @@
               <div id="kpi-served-sub" class="kpi-sub mono">vs 99.50% PropGreedy</div>
             </div>
 
-            <div class="kpi-tile kpi-tile-hero">
+            <div id="kpi-queue-tile" class="kpi-tile kpi-tile-hero">
               <div class="kpi-label">Waiting Queue</div>
               <div class="kpi-main-row">
                 <span id="kpi-queue-val" class="kpi-value cyan-txt mono">3 req</span>
@@ -229,22 +256,25 @@
         </section>
 
         <!-- Bottom-Right Card: Inside the Trust Gate -->
-        <section class="card gate-card" aria-label="Inside the Trust Gate">
+        <section id="card-trust-gate" class="card gate-card" aria-label="Inside the Trust Gate">
           <div class="card-header">
             <div class="card-title-group">
-              <h2 class="card-title">Inside the Trust Gate · <span id="gate-zone-title" class="cyan-txt">Zone Z0</span></h2>
+              <h2 class="card-title">Inside the Trust Gate · <span id="gate-zone-title" class="cyan-txt">Zone Z0</span>
+              </h2>
             </div>
             <div class="card-meta">
               <span id="gate-h-badge" class="meta-pill pill-cyan mono">H = 5 / 5</span>
               <span id="gate-cal-badge" class="meta-pill pill-emerald mono">Calibration: ACTIVE</span>
-              <button id="btn-inspect-xray" class="btn-inspect-xray" type="button" title="Open 4-panel Trust X-Ray focused on this zone">
+              <button id="btn-inspect-xray" class="btn-inspect-xray" type="button"
+                title="Open 4-panel Trust X-Ray focused on this zone">
                 Inspect in Trust X-Ray →
               </button>
             </div>
           </div>
 
           <!-- 5-Block Self-Explanatory Contiguous Prefix Cutoff Ladder -->
-          <div id="trust-ladder" class="trust-ladder" role="list" aria-label="Per-lead horizon trust cutoff ladder"></div>
+          <div id="trust-ladder" class="trust-ladder" role="list" aria-label="Per-lead horizon trust cutoff ladder">
+          </div>
 
           <!-- Compact Demand vs Forecast & Earned Horizon H(t) Dual Plot -->
           <div class="chart-box">
@@ -272,7 +302,8 @@
 
         <div class="xray-toolbar-right">
           <span class="selector-label">Detector Lead</span>
-          <div id="xray-lead-pills" class="seg-pills mono" role="group" aria-label="Select Forecast Lead h=1 to h=5"></div>
+          <div id="xray-lead-pills" class="seg-pills mono" role="group" aria-label="Select Forecast Lead h=1 to h=5">
+          </div>
         </div>
       </div>
 
@@ -282,7 +313,8 @@
         <section class="card xray-card" aria-label="Multi-Lead Forecasts and Cold-Start Trust">
           <div class="card-header">
             <div class="card-title-group">
-              <h2 class="card-title">Multi-Lead Forecasts &amp; Cold-Start Trust <span class="muted-tag mono">D6</span></h2>
+              <h2 class="card-title">Multi-Lead Forecasts &amp; Cold-Start Trust <span class="muted-tag mono">D6</span>
+              </h2>
             </div>
             <span id="xray-coldstart-badge" class="meta-pill pill-cyan mono">H(0) = 0 → Earned H = 5 / 5</span>
           </div>
@@ -322,12 +354,14 @@
         <section class="card xray-card trace-card" aria-label="Explain This Decision Live Pipeline Trace">
           <div class="card-header">
             <div class="card-title-group">
-              <h2 class="card-title">Explain This Decision · Live Pipeline Trace <span class="muted-tag mono">D2 · D4 · D5</span></h2>
+              <h2 class="card-title">Explain This Decision · Live Pipeline Trace <span class="muted-tag mono">D2 · D4 ·
+                  D5</span></h2>
             </div>
             <span id="xray-trace-badge" class="meta-pill pill-slate mono">Step 45 · Zone Z0</span>
           </div>
           <div class="trace-body">
-            <div id="xray-trace-steps" class="trace-steps" role="list" aria-label="5-stage mathematical decision trace"></div>
+            <div id="xray-trace-steps" class="trace-steps" role="list" aria-label="5-stage mathematical decision trace">
+            </div>
             <div id="xray-trace-explain" class="trace-explain-box" aria-live="polite"></div>
           </div>
         </section>
@@ -399,7 +433,8 @@
             </div>
             <div class="honesty-audit-box">
               <div class="audit-strip-header">
-                <span class="audit-strip-title">Pre-Registered Non-Inferiority Audit (vs. Best Fixed-H, −2.0 pp margin)</span>
+                <span class="audit-strip-title">Pre-Registered Non-Inferiority Audit (vs. Best Fixed-H, −2.0 pp
+                  margin)</span>
                 <span id="audit-pass-count" class="mono emerald-txt">21 / 23 PASS</span>
               </div>
               <div id="proof-phase-strip" class="phase-strip" aria-label="23-Phase Non-Inferiority Visual Bar"></div>
@@ -415,7 +450,8 @@
       <div class="status-left">
         <span class="status-ok">● SYSTEM READY</span>
         <span class="status-sep">·</span>
-        <span id="footer-repro-note">Validation: 0–9 · Held-Out Test: 1000–1029 · Stress: 2000–2014 · Core Frozen @ <strong class="cyan-txt">52d3ff1</strong></span>
+        <span id="footer-repro-note">Validation: 0–9 · Held-Out Test: 1000–1029 · Stress: 2000–2014 · Core Frozen @
+          <strong class="cyan-txt">52d3ff1</strong></span>
         <span class="status-sep">·</span>
         <span>100% OFFLINE</span>
         <span class="status-sep">·</span>
@@ -428,4 +464,5 @@
   <script src="/static/plotly.min.js"></script>
   <script src="/static/app.js"></script>
 </body>
+
 </html>

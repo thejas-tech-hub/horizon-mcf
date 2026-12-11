@@ -2,7 +2,7 @@
 
 Team AlgoRythms · Perceptron Hackathon 2026 Finals · Theme 4, Problem 7 · IIT Bombay × Optiver
 
-The Finals evaluation uses the core tree from **`52d3ff1`**. The frozen checkout passed **206 tests**. The scalability and stress CLI smoke tests bring the suite to **208 passing tests**, verified on Python 3.11.15. The Finals setup targets Python 3.11.9. [Setup and run commands](README.md)
+The Finals evaluation uses the core tree from **`52d3ff1`**. The frozen checkout passed **206 tests**. Adding the scalability, stress, and offline FastAPI dashboard suites brings the repository to **227 passing tests**, verified on Python 3.11.15. The Finals setup targets Python 3.11.9. [Setup and run commands](README.md)
 
 ## Modules
 
@@ -32,6 +32,7 @@ The Finals evaluation uses the core tree from **`52d3ff1`**. The frozen checkout
 | D5 | Discounted demand uses the sum of weights for normalization. An ETA of $j$ within horizon $H$ earns $(H-j+1)/H$ capacity credit. |
 | D6 | Each lead earns trust after 20 matured residuals. False-alarm diagnostics mask the first 25 steps for the default five-lead planner. |
 | D7 | Residual PPO and NYC Taxi replay are deferred. Finals evidence focuses on Stage 1–2 evaluation, ablations, statistical reporting, and an offline demo. |
+| D8 | Core modules remain strictly frozen at `52d3ff1`; locked CSVs stamped `1b4f55a` (`finals_long_run_30seed`, `scalability`, `stress_analysis`) have an empty core diff against `52d3ff1`, confirming byte-identical frozen-core execution. |
 
 [Architecture and design decisions](docs/decisions.md)
 
@@ -39,7 +40,7 @@ The Finals evaluation uses the core tree from **`52d3ff1`**. The frozen checkout
 
 | Run | Seeds and scope |
 |---|---|
-| Validation | Seeds 0–9 select Fixed-H comparators per phase. |
+| Validation | Seeds 0–9 (`experiments/results/val_audit_10seed/`) select Fixed-H comparators per phase across the five standard regimes; seeds 0–4 (`experiments/results/val_long_run_5seed/`) select comparators for `long_run`. |
 | Locked Finals | Seeds 1000–1029 across stable, drift, shock, shock in drift, false alarm, and the 5,000-step long run. The README records the frozen-checkout comparisons and attributes the locked phase summary to the team’s report. |
 | Scalability | Seed 42, five city sizes from 8 to 100 zones, 30 warm-up and 100 measured decisions per size. |
 | Supplementary stress | Seeds 2000–2014, 350 steps per episode, change at step 150. The stale-forecaster shock and tight-capacity inversion are separate from the locked Finals series. |

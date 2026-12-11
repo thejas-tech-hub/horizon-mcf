@@ -195,13 +195,28 @@ def test_presets_and_json_state_schema() -> None:
     assert s.current_step == 147
     assert all(z["horizon"] == 5 for z in s.to_json_state()["zones"])
 
-    # 3) spike_demo: false_alarm, seed 42, t = 104
+    # 3) spike_demo: false_alarm, seed 42, t = 104 (and playback=True -> t = 100)
     s.jump_to_preset("spike_demo")
     assert (s.scenario, s.seed, s.current_step) == DEMO_PRESETS["spike_demo"] == ("false_alarm", 42, 104)
     st_spike = s.to_json_state()
     json.dumps(st_spike, allow_nan=False)
     assert st_spike["zones"][0]["horizon"] == 5
     assert 100 in st_spike["series"]["shock_steps"]
+
+    s.jump_to_preset("spike_demo", playback=True)
+    assert (s.scenario, s.seed, s.current_step) == ("false_alarm", 42, 100)
+
+    # 4) Guided 4-beat story entry points
+    for beat_preset, expected in (
+        ("story_calm", ("shock", 42, 45)),
+        ("story_shock", ("shock", 42, 148)),
+        ("story_reroute", ("shock", 42, 152)),
+        ("story_spike", ("false_alarm", 42, 100)),
+    ):
+        s.jump_to_preset(beat_preset)
+        assert (s.scenario, s.seed, s.current_step) == expected
+        assert s.focus_zone == 0
+        json.dumps(s.to_json_state(), allow_nan=False)
 
     with pytest.raises(ValueError, match="Unknown preset"):
         s.jump_to_preset("invalid_preset")
@@ -530,6 +545,12 @@ def test_3tab_html_and_evidence_506x_parity() -> None:
     assert "Live Prototype" in html
     assert "Trust X-Ray" in html
     assert "Benchmark Evidence" in html
+    assert "0.5×" in html and "1×" in html and "2×" in html
+    assert "1. Calm" in html
+    assert "2. Shock &amp; Cutoff" in html
+    assert "3. Reroute &amp; Win" in html
+    assert "4. Spike Check" in html
+    assert "Next Step →" in html
     assert "5.06×" in html
     assert "5.07×" not in html
 

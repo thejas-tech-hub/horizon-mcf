@@ -36,6 +36,58 @@
   const NODE_RADIUS = 31;
   const TRUST_ARC_RADIUS = 40;
   const FOCUS_HALO_RADIUS = 48;
+  const SPOTLIGHT_HALO_RADIUS = 54;
+
+  // Readable slow-motion playback tiers (0.5x default ~880ms, 1x ~450ms, 2x ~200ms)
+  const SPEED_CONFIGS = {
+    "0.5": { stepDelayMs: 880, vehicleScale: 0.56, ringMotionMs: 400 },
+    "1": { stepDelayMs: 450, vehicleScale: 0.88, ringMotionMs: 250 },
+    "2": { stepDelayMs: 200, vehicleScale: 1.32, ringMotionMs: 140 },
+  };
+
+  // Guided 60-Second 4-Beat Story Choreography
+  const STORY_BEATS = {
+    1: {
+      tone: "emerald",
+      caption:
+        "Step 1 — Calm City: Earned trust balances 56 vans with near-zero waiting queues while automatically isolating routine local noise on Z4.",
+      spotlightCards: ["card-city-map"],
+      spotlightZone: null,
+      spotlightKpiQueue: false,
+      spotlightCtas: false,
+      nextTitle: "Advance to Step 2: 5× Shock & Cutoff",
+    },
+    2: {
+      tone: "crimson",
+      caption:
+        "Step 2 — 5× Shock Strikes Z0: Error breaches P99 → Trust Ring snaps 5 → 1 (cutting h=2..5) and Calibration FREEZES so the shock cannot blind the alarm.",
+      spotlightCards: ["card-trust-gate"],
+      spotlightZone: 0,
+      spotlightKpiQueue: false,
+      spotlightCtas: false,
+      nextTitle: "Advance to Step 3: MCF Reroutes & Beats Rival",
+    },
+    3: {
+      tone: "cyan",
+      caption:
+        "Step 3 — MCF Reroutes & Beats Rival: Calm zones dispatch idle vans into Z0—holding our cyan queue flat while ProportionalGreedy climbs.",
+      spotlightCards: ["card-live-race"],
+      spotlightZone: null,
+      spotlightKpiQueue: true,
+      spotlightCtas: false,
+      nextTitle: "Advance to Step 4: 1-Step Spike Check",
+    },
+    4: {
+      tone: "violet",
+      caption:
+        "Step 4 — Spike Check: 1-step burst hits Z0 at t=100, yet 2-of-3 hysteresis holds H=5 without false collapse — inspect Trust X-Ray or Evidence →",
+      spotlightCards: [],
+      spotlightZone: 0,
+      spotlightKpiQueue: false,
+      spotlightCtas: true,
+      nextTitle: "Restart Guided Story at Step 1: Calm City",
+    },
+  };
 
   const ZONE_POSITIONS = Array.from({ length: 8 }, (_, i) => {
     const angle = (-90 + i * 45) * (Math.PI / 180);
@@ -50,7 +102,11 @@
   let latestState = null;
   let evidenceData = null;
   let activeView = "live"; // "live" | "xray" | "proof"
-  let activePreset = "calm";
+  let playbackSpeed = "0.5"; // "0.5" | "1" | "2"
+  let activeStoryBeat = 1; // 1..4 when Guided Story spotlight/caption is active, null in free-form Q&A
+  let lastStoryBeat = 1; // remembers last story beat so Next Step -> resumes smoothly after Q&A detours
+  let spotlightZoneId = null;
+  let manualDirty = false;
   let xrayLead = 1; // 1..5
   let proofBottomLeftMode = "scaling"; // "scaling" | "stress"
   let isPlaying = false;
@@ -61,6 +117,8 @@
   let stateEpoch = 0;
   let activeVehicleCurves = [];
   let zoneDomCache = [];
+  let lastVehicleFrameMs = null;
+  let vehiclePhaseClock = 0;
 
   // DOM elements
   const svgStageWrap = document.getElementById("svg-stage-wrap");
@@ -77,10 +135,10 @@
   const playIcon = document.getElementById("play-icon");
   const playLabel = document.getElementById("play-label");
   const btnStep1 = document.getElementById("btn-step-1");
-  const btnStep10 = document.getElementById("btn-step-10");
   const btnShock = document.getElementById("btn-shock");
   const btnSpike = document.getElementById("btn-spike");
   const btnReset = document.getElementById("btn-reset");
+  const btnStoryNext = document.getElementById("btn-story-next");
   const selectBaseline = document.getElementById("select-baseline");
 
   function createSvg(tag, attrs = {}) {
@@ -165,6 +223,19 @@
         "data-zone": id,
       });
       grp.addEventListener("click", () => selectFocusZone(id));
+
+      const spotlightRing = createSvg("circle", {
+        cx: pos.x.toFixed(1),
+        cy: pos.y.toFixed(1),
+        r: SPOTLIGHT_HALO_RADIUS,
+        fill: "none",
+        stroke: COLORS.cyan,
+        "stroke-width": 2.0,
+        "stroke-dasharray": "6 4",
+        filter: "url(#glow-cyan)",
+        class: "zone-spotlight-ring",
+      });
+      grp.appendChild(spotlightRing);
 
       const hoverRing = createSvg("circle", {
         cx: pos.x.toFixed(1),
@@ -304,6 +375,7 @@
         pos,
         qx,
         qy,
+        spotlightRing,
         focusRing,
         arcs,
         coreCircle,
@@ -386,7 +458,105 @@
     }
   }
 
-  function setPlaying(nextPlaying, stopAt = null) {
+  function getPlaybackDelayMs() {
+    return (SPEED_CONFIGS[playbackSpeed] || SPEED_CONFIGS["0.5"]).stepDelayMs;
+  }
+
+  function setPlaybackSpeed(speedKey) {
+    if (!Object.prototype.hasOwnProperty.call(SPEED_CONFIGS, speedKey)) return;
+    playbackSpeed = speedKey;
+    const cfg = SPEED_CONFIGS[speedKey];
+    document.querySelectorAll("#speed-pills .speed-pill").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.speed === speedKey);
+    });
+    document.documentElement.style.setProperty(
+      "--ring-motion",
+      `${cfg.ringMotionMs}ms cubic-bezier(0.22, 1, 0.36, 1)`
+    );
+    if (isPlaying && playTimer !== null && !stepInFlight) {
+      clearTimeout(playTimer);
+      playTimer = null;
+      scheduleNextTick(Math.min(cfg.stepDelayMs, 140));
+    }
+  }
+
+  function clearSpotlightsOnly() {
+    spotlightZoneId = null;
+    for (const cardId of ["card-city-map", "card-live-race", "card-trust-gate"]) {
+      const el = document.getElementById(cardId);
+      if (el) el.classList.remove("story-spotlight");
+    }
+    const qTile = document.getElementById("kpi-queue-tile");
+    if (qTile) qTile.classList.remove("story-kpi-spotlight");
+    for (const ctaId of ["btn-inspect-xray", "tab-proof"]) {
+      const ctaEl = document.getElementById(ctaId);
+      if (ctaEl) ctaEl.classList.remove("story-cta-glow");
+    }
+    for (const dom of zoneDomCache) {
+      if (dom && dom.spotlightRing) {
+        dom.spotlightRing.classList.remove("active");
+      }
+    }
+  }
+
+  function syncZoneSpotlightRings() {
+    for (const dom of zoneDomCache) {
+      if (dom && dom.spotlightRing) {
+        dom.spotlightRing.classList.toggle("active", spotlightZoneId === dom.id);
+      }
+    }
+  }
+
+  function applyStoryBeatUI(beatNum) {
+    const cfg = STORY_BEATS[beatNum];
+    if (!cfg) return;
+    activeStoryBeat = beatNum;
+    lastStoryBeat = beatNum;
+    clearSpotlightsOnly();
+    spotlightZoneId = cfg.spotlightZone;
+
+    document.querySelectorAll(".story-pill[data-beat]").forEach((btn) => {
+      btn.classList.toggle("active", Number(btn.dataset.beat) === beatNum);
+    });
+
+    for (const cardId of cfg.spotlightCards) {
+      const el = document.getElementById(cardId);
+      if (el) el.classList.add("story-spotlight");
+    }
+    if (cfg.spotlightKpiQueue) {
+      const qTile = document.getElementById("kpi-queue-tile");
+      if (qTile) qTile.classList.add("story-kpi-spotlight");
+    }
+    if (cfg.spotlightCtas) {
+      for (const ctaId of ["btn-inspect-xray", "tab-proof"]) {
+        const ctaEl = document.getElementById(ctaId);
+        if (ctaEl) ctaEl.classList.add("story-cta-glow");
+      }
+    }
+    if (btnStoryNext) {
+      btnStoryNext.title = cfg.nextTitle;
+    }
+    syncZoneSpotlightRings();
+  }
+
+  function exitGuidedStory() {
+    if (activeStoryBeat !== null) {
+      lastStoryBeat = activeStoryBeat;
+    }
+    activeStoryBeat = null;
+    clearSpotlightsOnly();
+    document.querySelectorAll(".story-pill[data-beat]").forEach((btn) => {
+      btn.classList.remove("active");
+    });
+    if (btnStoryNext) {
+      btnStoryNext.title = "Continue Guided Story walkthrough";
+    }
+    if (latestState) {
+      renderNarrativeStrip(latestState);
+    }
+  }
+
+  function setPlaying(nextPlaying, stopAt = null, initialDelayMs = null) {
     isPlaying = Boolean(nextPlaying);
     autoPauseStep = isPlaying ? stopAt : null;
     if (playTimer !== null) {
@@ -397,12 +567,14 @@
     playIcon.textContent = isPlaying ? "❚❚" : "▸";
     playLabel.textContent = isPlaying ? "Pause" : "Play";
     if (isPlaying) {
-      scheduleNextTick(60);
+      const firstWait = initialDelayMs !== null ? initialDelayMs : Math.min(getPlaybackDelayMs(), 160);
+      scheduleNextTick(firstWait);
     }
   }
 
-  function scheduleNextTick(delayMs = 220) {
+  function scheduleNextTick(delayMs = null) {
     if (!isPlaying) return;
+    const waitMs = delayMs !== null ? delayMs : getPlaybackDelayMs();
     playTimer = window.setTimeout(async () => {
       if (!isPlaying) return;
       if (inFlight || stepInFlight) {
@@ -436,8 +608,8 @@
       } finally {
         stepInFlight = false;
       }
-      scheduleNextTick(220);
-    }, delayMs);
+      scheduleNextTick(getPlaybackDelayMs());
+    }, waitMs);
   }
 
   // --------------------------------------------------- SVG Dispatch Tooltip Helpers
@@ -681,6 +853,7 @@
 
       dom.frozenGroup.setAttribute("opacity", zone.window_frozen ? "1" : "0");
     }
+    syncZoneSpotlightRings();
   }
 
   // 60fps requestAnimationFrame Vehicle Glider
@@ -714,10 +887,17 @@
   }
 
   function animateVehicles(nowMs) {
-    const tSec = nowMs * 0.001;
+    if (lastVehicleFrameMs === null) {
+      lastVehicleFrameMs = nowMs;
+    }
+    const dtSec = Math.min(0.08, Math.max(0, (nowMs - lastVehicleFrameMs) * 0.001));
+    lastVehicleFrameMs = nowMs;
+    const vScale = (SPEED_CONFIGS[playbackSpeed] || SPEED_CONFIGS["0.5"]).vehicleScale;
+    vehiclePhaseClock = (vehiclePhaseClock + dtSec * vScale) % 10000.0;
+
     for (const item of vehicleNodes) {
       const { p0, pc, p2, speed } = item.curve;
-      const t = (tSec * speed + item.phaseOffset) % 1.0;
+      const t = (vehiclePhaseClock * speed + item.phaseOffset) % 1.0;
       const omt = 1.0 - t;
       const x = omt * omt * p0.x + 2 * omt * t * pc.x + t * t * p2.x;
       const y = omt * omt * p0.y + 2 * omt * t * pc.y + t * t * p2.y;
@@ -748,12 +928,27 @@
     }
   }
 
-  function renderHeaderAndKpis(state) {
-    document.getElementById("step-counter").textContent =
-      `Step ${state.step} / ${state.max_steps}`;
+  function setNarrativeCaption(text, highlightPrefix = false) {
+    const el = document.getElementById("narrative-text");
+    if (!el) return;
+    el.replaceChildren();
+    el.title = text;
+    if (highlightPrefix) {
+      const colonIdx = text.indexOf(": ");
+      if (colonIdx > 0) {
+        const prefixEl = document.createElement("strong");
+        prefixEl.className = "story-step-prefix";
+        prefixEl.textContent = text.slice(0, colonIdx + 1);
+        el.append(prefixEl, document.createTextNode(text.slice(colonIdx + 1)));
+        return;
+      }
+    }
+    el.textContent = text;
+  }
 
+  function renderNarrativeStrip(state) {
     const phaseLabel = state.phase_label.toUpperCase();
-    const tone =
+    const liveTone =
       state.phase_tone ||
       (phaseLabel.includes("SHOCK")
         ? "crimson"
@@ -764,13 +959,35 @@
         : "emerald");
 
     const phaseBadge = document.getElementById("phase-badge");
-    phaseBadge.textContent = phaseLabel;
-    phaseBadge.className = `phase-badge phase-${tone} mono`;
-
     const dot = document.getElementById("narrative-dot");
-    dot.className = `narrative-dot ${tone}`;
 
-    document.getElementById("narrative-text").textContent = state.narrative;
+    if (activeStoryBeat !== null && STORY_BEATS[activeStoryBeat]) {
+      const beatCfg = STORY_BEATS[activeStoryBeat];
+      if (phaseBadge) {
+        phaseBadge.textContent = phaseLabel;
+        phaseBadge.className = `phase-badge phase-${liveTone} mono hidden`;
+      }
+      if (dot) {
+        dot.className = `narrative-dot ${beatCfg.tone}`;
+      }
+      setNarrativeCaption(beatCfg.caption, true);
+    } else {
+      if (phaseBadge) {
+        phaseBadge.textContent = phaseLabel;
+        phaseBadge.className = `phase-badge phase-${liveTone} mono`;
+      }
+      if (dot) {
+        dot.className = `narrative-dot ${liveTone}`;
+      }
+      setNarrativeCaption(state.narrative, false);
+    }
+  }
+
+  function renderHeaderAndKpis(state) {
+    document.getElementById("step-counter").textContent =
+      `Step ${state.step} / ${state.max_steps}`;
+
+    renderNarrativeStrip(state);
     document.getElementById("decision-chip").textContent =
       `OR-Tools MCF · ${state.decision_ms.toFixed(2)} ms`;
 
@@ -1632,9 +1849,12 @@
             x: 0.02,
             font: { size: 11.5, color: COLORS.subtext },
           },
-          margin: { t: 28, r: 8, b: 36, l: 46 },
+          margin: { t: 28, r: 10, b: 60, l: 46 },
           xaxis: {
             gridcolor: COLORS.grid,
+            zeroline: false,
+            automargin: true,
+            tickangle: -25,
             tickfont: { family: FONT_UI, size: 10.5, color: COLORS.subtext },
           },
           yaxis: {
@@ -1724,6 +1944,13 @@
           },
         ],
         baseProofLayout({
+          margin: { t: 24, r: 12, b: 42, l: 50 },
+          xaxis: {
+            gridcolor: COLORS.grid,
+            zeroline: false,
+            automargin: true,
+            tickfont: { family: FONT_UI, size: 11, color: COLORS.subtext },
+          },
           yaxis: {
             gridcolor: COLORS.grid,
             range: [0, topY],
@@ -1748,6 +1975,7 @@
 
       const rx = recFa.recovery_bars.map((b) => b.label);
       const ry = recFa.recovery_bars.map((b) => b.recovery_pct);
+      const rSteps = recFa.recovery_bars.map((b) => b.mean_recovery_steps);
       window.Plotly.react(
         "chart-proof-recovery",
         [
@@ -1755,12 +1983,14 @@
             type: "bar",
             x: rx,
             y: ry,
+            customdata: rSteps,
             marker: { color: recFa.recovery_bars.map((b) => barColorFor(b.controller)) },
             text: ry.map((v) => `<b>${v.toFixed(0)}%</b>`),
             textposition: "outside",
             cliponaxis: false,
-            textfont: { family: FONT_MONO, size: 11.5, color: COLORS.bright },
-            hovertemplate: "<b>%{x}</b>: %{y:.1f}% recovered<extra></extra>",
+            textfont: { family: FONT_MONO, size: 10.5, color: COLORS.bright },
+            hovertemplate:
+              "<b>%{x}</b>: %{y:.1f}% recovered<br>Mean steps (recovered): %{customdata:.1f}<extra></extra>",
           },
         ],
         baseProofLayout({
@@ -1769,7 +1999,14 @@
             x: 0.02,
             font: { size: 11.5, color: COLORS.subtext },
           },
-          margin: { t: 28, r: 8, b: 34, l: 44 },
+          margin: { t: 28, r: 8, b: 56, l: 44 },
+          xaxis: {
+            gridcolor: COLORS.grid,
+            zeroline: false,
+            automargin: true,
+            tickangle: -25,
+            tickfont: { family: FONT_UI, size: 10.5, color: COLORS.subtext },
+          },
           yaxis: {
             gridcolor: COLORS.grid,
             range: [0, 95],
@@ -1950,22 +2187,16 @@
     }
   }
 
-  // --------------------------------------------------- Interactive Handlers
+  // --------------------------------------------------- Interactive & Guided Story Handlers
   async function selectFocusZone(zoneId) {
+    exitGuidedStory();
     await runLockedAction(async () => {
       const state = await apiCall("/api/config", "POST", { focus_zone: zoneId });
       renderState(state);
     });
   }
 
-  function highlightPresetPill(presetName) {
-    activePreset = presetName;
-    document.querySelectorAll(".pill-btn[data-preset]").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.preset === presetName);
-    });
-  }
-
-  async function switchView(nextView) {
+  function activateViewDOM(nextView) {
     activeView = nextView;
     const isLive = nextView === "live";
     const isXray = nextView === "xray";
@@ -1973,6 +2204,13 @@
 
     if (isProof && isPlaying) {
       setPlaying(false);
+    }
+
+    if (isXray || isProof) {
+      for (const ctaId of ["btn-inspect-xray", "tab-proof"]) {
+        const ctaEl = document.getElementById(ctaId);
+        if (ctaEl) ctaEl.classList.remove("story-cta-glow");
+      }
     }
 
     for (const [id, active] of [
@@ -1985,7 +2223,7 @@
       tabEl.setAttribute("aria-selected", String(active));
     }
 
-    // Context-aware header & narrative strip
+    // Context-aware header & Guided Story Strip
     document.getElementById("stage-remote").classList.toggle("hidden", isProof);
     document.getElementById("evidence-provenance").classList.toggle("hidden", !isProof);
     document.getElementById("narrative-banner").classList.toggle("hidden", isProof);
@@ -1993,6 +2231,13 @@
     document.getElementById("view-live").classList.toggle("hidden", !isLive);
     document.getElementById("view-xray").classList.toggle("hidden", !isXray);
     document.getElementById("view-proof").classList.toggle("hidden", !isProof);
+  }
+
+  async function switchView(nextView) {
+    activateViewDOM(nextView);
+    const isLive = nextView === "live";
+    const isXray = nextView === "xray";
+    const isProof = nextView === "proof";
 
     if (isProof) {
       if (!evidenceData) {
@@ -2015,6 +2260,102 @@
         resizeVisiblePlots();
       });
     }
+  }
+
+  async function runStoryBeat(beatNum) {
+    setPlaying(false);
+    await runLockedAction(async () => {
+      const switchedFromOtherTab = activeView !== "live";
+      if (switchedFromOtherTab) {
+        activateViewDOM("live");
+      }
+
+      if (beatNum === 1) {
+        manualDirty = false;
+        let state = await apiCall("/api/preset", "POST", {
+          preset: "story_calm",
+          playback: false,
+        });
+        if (state.baseline_name !== "ProportionalGreedy") {
+          state = await apiCall("/api/config", "POST", {
+            baseline: "ProportionalGreedy",
+            focus_zone: 0,
+          });
+        }
+        applyStoryBeatUI(1);
+        renderState(state);
+      } else if (beatNum === 2) {
+        manualDirty = false;
+        let state = await apiCall("/api/preset", "POST", {
+          preset: "story_shock",
+          playback: true,
+        });
+        if (state.baseline_name !== "ProportionalGreedy") {
+          state = await apiCall("/api/config", "POST", {
+            baseline: "ProportionalGreedy",
+            focus_zone: 0,
+          });
+        }
+        applyStoryBeatUI(2);
+        renderState(state);
+        setPlaying(true, 152, Math.min(getPlaybackDelayMs(), 650));
+      } else if (beatNum === 3) {
+        const canContinue =
+          latestState &&
+          latestState.scenario === "shock" &&
+          latestState.seed === 42 &&
+          !manualDirty &&
+          latestState.step >= 148 &&
+          latestState.step < 170;
+
+        if (canContinue) {
+          let state = latestState;
+          if (state.baseline_name !== "ProportionalGreedy" || state.focus_zone !== 0) {
+            state = await apiCall("/api/config", "POST", {
+              baseline: "ProportionalGreedy",
+              focus_zone: 0,
+            });
+          }
+          applyStoryBeatUI(3);
+          renderState(state);
+          setPlaying(true, 170, Math.min(getPlaybackDelayMs(), 320));
+        } else {
+          manualDirty = false;
+          let state = await apiCall("/api/preset", "POST", {
+            preset: "story_reroute",
+            playback: true,
+          });
+          if (state.baseline_name !== "ProportionalGreedy") {
+            state = await apiCall("/api/config", "POST", {
+              baseline: "ProportionalGreedy",
+              focus_zone: 0,
+            });
+          }
+          applyStoryBeatUI(3);
+          renderState(state);
+          setPlaying(true, 170, Math.min(getPlaybackDelayMs(), 550));
+        }
+      } else if (beatNum === 4) {
+        manualDirty = false;
+        let state = await apiCall("/api/preset", "POST", {
+          preset: "story_spike",
+          playback: true,
+        });
+        if (state.baseline_name !== "ProportionalGreedy") {
+          state = await apiCall("/api/config", "POST", {
+            baseline: "ProportionalGreedy",
+            focus_zone: 0,
+          });
+        }
+        applyStoryBeatUI(4);
+        renderState(state);
+        setPlaying(true, 106, Math.min(getPlaybackDelayMs(), 550));
+      }
+
+      if (switchedFromOtherTab) {
+        window.requestAnimationFrame(resizeVisiblePlots);
+      }
+    });
   }
 
   function resizeVisiblePlots() {
@@ -2045,33 +2386,32 @@
 
   function bindControls() {
     btnPlay.addEventListener("click", () => {
-      setPlaying(!isPlaying, null);
+      const nextPlay = !isPlaying;
+      exitGuidedStory();
+      setPlaying(nextPlay, null, 160);
+    });
+
+    document.querySelectorAll("#speed-pills .speed-pill").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        setPlaybackSpeed(btn.dataset.speed);
+      });
     });
 
     btnStep1.addEventListener("click", () => {
       setPlaying(false);
+      exitGuidedStory();
       runLockedAction(async () => {
-        highlightPresetPill("");
         const state = await apiCall("/api/step", "POST", { steps: 1 });
-        renderState(state);
-      });
-    });
-
-    btnStep10.addEventListener("click", () => {
-      setPlaying(false);
-      runLockedAction(async () => {
-        highlightPresetPill("");
-        const state = await apiCall("/api/step", "POST", { steps: 10 });
         renderState(state);
       });
     });
 
     btnShock.addEventListener("click", () => {
       const wasPlaying = isPlaying;
-      const savedStop = autoPauseStep;
       setPlaying(false);
+      manualDirty = true;
+      exitGuidedStory();
       runLockedAction(async () => {
-        highlightPresetPill("");
         const targetZone = latestState ? latestState.focus_zone : 0;
         const state = await apiCall("/api/inject", "POST", {
           kind: "shock",
@@ -2080,18 +2420,18 @@
           steps: 2,
         });
         renderState(state);
-        if (wasPlaying && !state.done && (savedStop === null || state.step < savedStop)) {
-          setPlaying(true, savedStop);
+        if (wasPlaying && !state.done) {
+          setPlaying(true, null);
         }
       });
     });
 
     btnSpike.addEventListener("click", () => {
       const wasPlaying = isPlaying;
-      const savedStop = autoPauseStep;
       setPlaying(false);
+      manualDirty = true;
+      exitGuidedStory();
       runLockedAction(async () => {
-        highlightPresetPill("");
         const targetZone = latestState ? latestState.focus_zone : 0;
         const state = await apiCall("/api/inject", "POST", {
           kind: "spike",
@@ -2100,59 +2440,51 @@
           steps: 2,
         });
         renderState(state);
-        if (wasPlaying && !state.done && (savedStop === null || state.step < savedStop)) {
-          setPlaying(true, savedStop);
+        if (wasPlaying && !state.done) {
+          setPlaying(true, null);
         }
       });
     });
 
     btnReset.addEventListener("click", () => {
       setPlaying(false);
+      manualDirty = false;
+      exitGuidedStory();
+      lastStoryBeat = 0;
       runLockedAction(async () => {
-        highlightPresetPill("calm");
         const state = await apiCall("/api/reset", "POST", { preset: "calm" });
         renderState(state);
       });
     });
 
-    document.querySelectorAll(".pill-btn[data-preset]").forEach((btn) => {
+    document.querySelectorAll(".story-pill[data-beat]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const preset = btn.dataset.preset;
-        setPlaying(false);
-        runLockedAction(async () => {
-          highlightPresetPill(preset);
-          if (activeView === "proof") {
-            await switchView("live");
-          }
-          if (preset === "shock_demo") {
-            const state = await apiCall("/api/preset", "POST", {
-              preset: "shock_demo",
-              playback: true,
-            });
-            renderState(state);
-            setPlaying(true, 172);
-          } else {
-            const state = await apiCall("/api/preset", "POST", {
-              preset,
-              playback: false,
-            });
-            renderState(state);
-          }
-        });
+        const beatNum = Number(btn.dataset.beat);
+        if (beatNum >= 1 && beatNum <= 4) {
+          runStoryBeat(beatNum);
+        }
       });
     });
 
+    if (btnStoryNext) {
+      btnStoryNext.addEventListener("click", () => {
+        const baseBeat = activeStoryBeat !== null ? activeStoryBeat : lastStoryBeat;
+        const nextBeat = baseBeat >= 1 && baseBeat <= 3 ? baseBeat + 1 : 1;
+        runStoryBeat(nextBeat);
+      });
+    }
+
     selectBaseline.addEventListener("change", () => {
       const wasPlaying = isPlaying;
-      const savedStop = autoPauseStep;
       setPlaying(false);
+      exitGuidedStory();
       runLockedAction(async () => {
         const state = await apiCall("/api/config", "POST", {
           baseline: selectBaseline.value,
         });
         renderState(state);
         if (wasPlaying) {
-          setPlaying(true, savedStop);
+          setPlaying(true, null);
         }
       });
     });
@@ -2180,6 +2512,7 @@
     buildStaticGrid();
     buildPersistentZoneNodes();
     buildXraySelectors();
+    setPlaybackSpeed("0.5");
     bindControls();
     window.requestAnimationFrame(animateVehicles);
     await runLockedAction(async () => {
@@ -2188,6 +2521,21 @@
         apiCall("/api/evidence"),
       ]);
       evidenceData = ev;
+      if (
+        state.scenario === "shock" &&
+        state.seed === 42 &&
+        state.step === 45 &&
+        state.baseline_name === "ProportionalGreedy"
+      ) {
+        applyStoryBeatUI(1);
+      } else {
+        activeStoryBeat = null;
+        lastStoryBeat = 0;
+        clearSpotlightsOnly();
+        document.querySelectorAll(".story-pill[data-beat]").forEach((btn) => {
+          btn.classList.remove("active");
+        });
+      }
       renderState(state);
     });
   }
