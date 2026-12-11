@@ -60,7 +60,7 @@
     2: {
       tone: "crimson",
       caption:
-        "Step 2 — 5× Shock Strikes Z0: Error breaches P99 → Trust Ring snaps 5 → 1 (cutting h=2..5) and Calibration FREEZES so the shock cannot blind the alarm.",
+        "Step 2 — 5× Shock Strikes Z0: Error breaches P99 → Trust Ring contracts 5 → 3 → 1 (cutting h=2..5) and Calibration FREEZES so the shock cannot blind the alarm.",
       spotlightCards: ["card-trust-gate"],
       spotlightZone: 0,
       spotlightKpiQueue: false,
@@ -80,7 +80,7 @@
     4: {
       tone: "violet",
       caption:
-        "Step 4 — Spike Check: 1-step burst hits Z0 at t=100, yet 2-of-3 hysteresis holds H=5 without false collapse — inspect Trust X-Ray or Evidence →",
+        "Step 4 — Spike Check: 1-step burst hits Z0 at t=100; 2-of-3 hysteresis holds H=5 on this burst (Evidence tab reports the 2/23 extreme-outlier cost of 3× instant trip).",
       spotlightCards: [],
       spotlightZone: 0,
       spotlightKpiQueue: false,
