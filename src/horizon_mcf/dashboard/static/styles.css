@@ -29,6 +29,7 @@
   --font-ui: 'Segoe UI Variable', 'Segoe UI', system-ui, -apple-system, sans-serif;
   --font-mono: 'Cascadia Code', 'Consolas', monospace;
   --motion: 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ring-motion: 400ms cubic-bezier(0.22, 1, 0.36, 1);
   --gap: 13px;
   --radius: 12px;
 }
@@ -275,6 +276,48 @@ body {
   flex-shrink: 0;
 }
 
+.speed-pills {
+  height: 30px;
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  background: var(--inset);
+  border: 1px solid var(--border-bright);
+  border-radius: 8px;
+  padding: 1px 2px;
+  gap: 1px;
+  flex-shrink: 0;
+}
+
+.speed-pill {
+  height: 24px;
+  padding: 0 7px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  transition:
+    background var(--motion),
+    color var(--motion),
+    box-shadow var(--motion);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.speed-pill:hover {
+  color: var(--bright);
+}
+
+.speed-pill.active {
+  background: rgba(56, 189, 248, 0.15);
+  color: var(--cyan);
+  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.42);
+}
+
 .pill-btn,
 .tab-pill,
 .seg-pill,
@@ -352,24 +395,106 @@ body {
   box-shadow: 0 0 4px rgba(16, 185, 129, 0.55);
 }
 
-/* ----------------------------------------------------- Narrative Banner (34px) */
+/* -------------------------------------------- Guided Story & Narrative Strip (38px) */
 .narrative-banner {
-  height: 34px;
-  min-height: 34px;
+  height: 38px;
+  min-height: 38px;
   padding: 0 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 11px;
   background: #0D1119;
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
 }
 
-.narrative-left {
+.story-controls {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.story-pills {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  background: var(--inset);
+  border: 1px solid var(--border-bright);
+  border-radius: 8px;
+  padding: 2px;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.story-pill {
+  height: 24px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--subtext);
+  font-family: var(--font-ui);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background var(--motion),
+    color var(--motion),
+    box-shadow var(--motion);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.story-pill:hover {
+  color: var(--bright);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.story-pill.active {
+  background: rgba(56, 189, 248, 0.16);
+  color: var(--cyan);
+  font-weight: 700;
+  box-shadow: inset 0 0 0 1px rgba(56, 189, 248, 0.48);
+}
+
+.btn-story-next {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid #7DD3FC;
+  background: linear-gradient(180deg, #38BDF8 0%, #0EA5E9 100%);
+  color: #041019;
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.28);
+  transition:
+    background var(--motion),
+    border-color var(--motion),
+    transform var(--motion),
+    box-shadow var(--motion);
+}
+
+.btn-story-next:hover {
+  background: linear-gradient(180deg, #7DD3FC 0%, #38BDF8 100%);
+  border-color: #BAE6FD;
+  box-shadow: 0 0 14px rgba(56, 189, 248, 0.44);
+}
+
+.btn-story-next:active {
+  transform: translateY(1px);
+}
+
+.narrative-left,
+.narrative-center {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
   flex: 1;
 }
@@ -411,6 +536,11 @@ body {
 .narrative-dot.spike {
   background: var(--violet);
   box-shadow: 0 0 5px rgba(167, 139, 250, 0.55);
+}
+
+.narrative-dot.cyan {
+  background: var(--cyan);
+  box-shadow: 0 0 6px rgba(56, 189, 248, 0.65);
 }
 
 @keyframes pulseDot {
@@ -468,11 +598,16 @@ body {
 
 .narrative-text {
   margin: 0;
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--bright);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.story-step-prefix {
+  color: var(--cyan);
+  font-weight: 700;
 }
 
 .decision-chip {
@@ -498,6 +633,63 @@ body {
   min-height: 0;
   min-width: 0;
   overflow: hidden;
+  transition:
+    border-color 300ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 300ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.card.story-spotlight {
+  border-color: rgba(56, 189, 248, 0.72);
+  box-shadow:
+    inset 0 1px 0 rgba(125, 211, 252, 0.22),
+    0 0 0 1px rgba(56, 189, 248, 0.24),
+    0 0 18px rgba(56, 189, 248, 0.16);
+  animation: storyCardGlow 2.4s infinite ease-in-out;
+}
+
+@keyframes storyCardGlow {
+
+  0%,
+  100% {
+    border-color: rgba(56, 189, 248, 0.62);
+    box-shadow:
+      inset 0 1px 0 rgba(125, 211, 252, 0.2),
+      0 0 0 1px rgba(56, 189, 248, 0.18),
+      0 0 14px rgba(56, 189, 248, 0.13);
+  }
+
+  50% {
+    border-color: rgba(125, 211, 252, 0.9);
+    box-shadow:
+      inset 0 1px 0 rgba(186, 230, 253, 0.3),
+      0 0 0 1px rgba(56, 189, 248, 0.34),
+      0 0 22px rgba(56, 189, 248, 0.22);
+  }
+}
+
+.story-cta-glow {
+  color: var(--bright) !important;
+  background: rgba(56, 189, 248, 0.22) !important;
+  box-shadow:
+    inset 0 0 0 1.2px rgba(56, 189, 248, 0.88),
+    0 0 12px rgba(56, 189, 248, 0.34) !important;
+  animation: storyCtaPulse 1.9s infinite ease-in-out;
+}
+
+@keyframes storyCtaPulse {
+
+  0%,
+  100% {
+    box-shadow:
+      inset 0 0 0 1.2px rgba(56, 189, 248, 0.75),
+      0 0 9px rgba(56, 189, 248, 0.26);
+  }
+
+  50% {
+    box-shadow:
+      inset 0 0 0 1.4px rgba(125, 211, 252, 0.98),
+      0 0 15px rgba(56, 189, 248, 0.45);
+  }
 }
 
 .card-header {
@@ -642,7 +834,7 @@ body {
 .right-stack {
   min-height: 0;
   display: grid;
-  grid-template-rows: 1.02fr 0.98fr;
+  grid-template-rows: minmax(0, 1.02fr) minmax(0, 0.98fr);
   gap: var(--gap);
 }
 
@@ -736,10 +928,33 @@ body {
 .zone-q-rect,
 .zone-frozen-group {
   transition:
-    stroke var(--motion),
-    fill var(--motion),
-    opacity var(--motion),
-    stroke-width var(--motion);
+    stroke var(--ring-motion),
+    fill var(--ring-motion),
+    opacity var(--ring-motion),
+    stroke-width var(--ring-motion);
+}
+
+.zone-spotlight-ring {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--ring-motion);
+}
+
+.zone-spotlight-ring.active {
+  opacity: 0.95;
+  animation: zoneSpotlightPulse 1.8s infinite ease-in-out;
+}
+
+@keyframes zoneSpotlightPulse {
+
+  0%,
+  100% {
+    stroke-opacity: 0.58;
+  }
+
+  50% {
+    stroke-opacity: 1;
+  }
 }
 
 .map-footer {
@@ -857,6 +1072,12 @@ body {
 .kpi-tile-hero {
   border-color: rgba(56, 189, 248, 0.32);
   background: linear-gradient(180deg, rgba(56, 189, 248, 0.07) 0%, var(--panel) 100%);
+  transition: border-color 300ms ease, box-shadow 300ms ease;
+}
+
+.kpi-tile-hero.story-kpi-spotlight {
+  border-color: rgba(56, 189, 248, 0.78);
+  box-shadow: 0 0 12px rgba(56, 189, 248, 0.18);
 }
 
 .kpi-label {
@@ -972,9 +1193,9 @@ body {
   gap: 2px;
   cursor: pointer;
   transition:
-    border-color var(--motion),
-    background var(--motion),
-    box-shadow var(--motion),
+    border-color var(--ring-motion),
+    background var(--ring-motion),
+    box-shadow var(--ring-motion),
     transform var(--motion);
 }
 
@@ -1399,6 +1620,29 @@ body {
   flex-shrink: 0;
 }
 
+/* ---------------------------- Mid-Width Scaling (125% Windows 1080p = 1536px) */
+@media (max-width: 1700px) {
+  .narrative-text {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    line-height: 1.2;
+    font-size: 11.5px;
+    max-height: 28px;
+  }
+
+  .story-pill {
+    padding: 0 6.5px;
+    font-size: 11px;
+  }
+
+  .btn-story-next {
+    padding: 0 9px;
+    font-size: 11.5px;
+  }
+}
+
 /* ------------------------------------- Compact Laptop Breakpoint (1366×768) */
 @media (max-height: 840px),
 (max-width: 1480px) {
@@ -1427,6 +1671,16 @@ body {
     font-size: 11.5px;
   }
 
+  .speed-pills {
+    height: 27px;
+  }
+
+  .speed-pill {
+    height: 22px;
+    padding: 0 5.5px;
+    font-size: 10.5px;
+  }
+
   .btn-play {
     min-width: 64px;
   }
@@ -1446,9 +1700,22 @@ body {
   }
 
   .narrative-banner {
-    height: 32px;
-    min-height: 32px;
+    height: 36px;
+    min-height: 36px;
     padding: 0 12px;
+    gap: 8px;
+  }
+
+  .story-pill {
+    height: 22px;
+    padding: 0 6px;
+    font-size: 11px;
+  }
+
+  .btn-story-next {
+    height: 25px;
+    padding: 0 8px;
+    font-size: 11px;
   }
 
   .workspace-live,
