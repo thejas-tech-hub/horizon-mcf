@@ -108,6 +108,7 @@ def _build_shock_queue_control(test_ep: pd.DataFrame | None) -> dict[str, Any]:
     shock_df["_slope"] = pd.to_numeric(shock_df["queue_drift_slope"], errors="coerce")
     controllers = (
         "HORIZON-MCF",
+        "Fixed-H5",
         "CUSUMReset",
         "ProportionalMCF",
         "ProportionalGreedy",
@@ -161,7 +162,14 @@ def _build_recovery_and_false_alarms(
         has_steps = "recovery_steps" in shock_df.columns
         if has_steps:
             shock_df["_rsteps"] = pd.to_numeric(shock_df["recovery_steps"], errors="coerce")
-        for ctrl in ("HORIZON-MCF", "CUSUMReset", "ProportionalGreedy", "MaxMinFairShare"):
+        for ctrl in (
+            "HORIZON-MCF",
+            "Fixed-H5",
+            "ProportionalMCF",
+            "CUSUMReset",
+            "ProportionalGreedy",
+            "MaxMinFairShare",
+        ):
             sub = shock_df.loc[shock_df["controller"] == ctrl]
             rec_arr = sub["_rec"].dropna().to_numpy(dtype=np.float64)
             if rec_arr.size == 0:

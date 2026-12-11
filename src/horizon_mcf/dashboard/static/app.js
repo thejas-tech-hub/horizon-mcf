@@ -50,7 +50,7 @@
     1: {
       tone: "emerald",
       caption:
-        "Step 1 — Calm City: All 8 zones earn 5-step trust (H=5). Forecasts balance 56 vans smoothly with near-zero waiting queues.",
+        "Step 1 — Calm City: Earned trust balances 56 vans with near-zero waiting queues while automatically isolating routine local noise on Z4.",
       spotlightCards: ["card-city-map"],
       spotlightZone: null,
       spotlightKpiQueue: false,
@@ -60,7 +60,7 @@
     2: {
       tone: "crimson",
       caption:
-        "Step 2 — 5× Shock Strikes Z0: Error breaches P99 → Trust Ring snaps 5 → 0 and Calibration FREEZES so the shock cannot blind the alarm.",
+        "Step 2 — 5× Shock Strikes Z0: Error breaches P99 → Trust Ring snaps 5 → 1 (cutting h=2..5) and Calibration FREEZES so the shock cannot blind the alarm.",
       spotlightCards: ["card-trust-gate"],
       spotlightZone: 0,
       spotlightKpiQueue: false,
@@ -1849,9 +1849,12 @@
             x: 0.02,
             font: { size: 11.5, color: COLORS.subtext },
           },
-          margin: { t: 28, r: 8, b: 36, l: 46 },
+          margin: { t: 28, r: 10, b: 60, l: 46 },
           xaxis: {
             gridcolor: COLORS.grid,
+            zeroline: false,
+            automargin: true,
+            tickangle: -25,
             tickfont: { family: FONT_UI, size: 10.5, color: COLORS.subtext },
           },
           yaxis: {
@@ -1941,6 +1944,13 @@
           },
         ],
         baseProofLayout({
+          margin: { t: 24, r: 12, b: 42, l: 50 },
+          xaxis: {
+            gridcolor: COLORS.grid,
+            zeroline: false,
+            automargin: true,
+            tickfont: { family: FONT_UI, size: 11, color: COLORS.subtext },
+          },
           yaxis: {
             gridcolor: COLORS.grid,
             range: [0, topY],
@@ -1965,6 +1975,7 @@
 
       const rx = recFa.recovery_bars.map((b) => b.label);
       const ry = recFa.recovery_bars.map((b) => b.recovery_pct);
+      const rSteps = recFa.recovery_bars.map((b) => b.mean_recovery_steps);
       window.Plotly.react(
         "chart-proof-recovery",
         [
@@ -1972,12 +1983,14 @@
             type: "bar",
             x: rx,
             y: ry,
+            customdata: rSteps,
             marker: { color: recFa.recovery_bars.map((b) => barColorFor(b.controller)) },
             text: ry.map((v) => `<b>${v.toFixed(0)}%</b>`),
             textposition: "outside",
             cliponaxis: false,
-            textfont: { family: FONT_MONO, size: 11.5, color: COLORS.bright },
-            hovertemplate: "<b>%{x}</b>: %{y:.1f}% recovered<extra></extra>",
+            textfont: { family: FONT_MONO, size: 10.5, color: COLORS.bright },
+            hovertemplate:
+              "<b>%{x}</b>: %{y:.1f}% recovered<br>Mean steps (recovered): %{customdata:.1f}<extra></extra>",
           },
         ],
         baseProofLayout({
@@ -1986,7 +1999,14 @@
             x: 0.02,
             font: { size: 11.5, color: COLORS.subtext },
           },
-          margin: { t: 28, r: 8, b: 34, l: 44 },
+          margin: { t: 28, r: 8, b: 56, l: 44 },
+          xaxis: {
+            gridcolor: COLORS.grid,
+            zeroline: false,
+            automargin: true,
+            tickangle: -25,
+            tickfont: { family: FONT_UI, size: 10.5, color: COLORS.subtext },
+          },
           yaxis: {
             gridcolor: COLORS.grid,
             range: [0, 95],

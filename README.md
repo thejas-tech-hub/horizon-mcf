@@ -50,15 +50,15 @@ pytest -v
 
 ### Held-out benchmarks
 
-Verify the frozen core and select each phase’s Fixed-H comparator using validation seeds `0..9`. The second command runs all six held-out scenarios and writes a fresh reproduction.
+Verify the frozen core and confirm the locked validation artifacts used to select each phase’s Fixed-H comparator: `experiments/results/val_audit_10seed/` (five standard regimes, validation seeds `0..9`) and `experiments/results/val_long_run_5seed/` (`long_run`, validation seeds `0..4`). To regenerate a fresh validation table or run a fresh held-out reproduction across the five standard scenarios:
 
 ```bash
 git diff --exit-code 52d3ff1 -- src/horizon_mcf/contracts.py src/horizon_mcf/simulator src/horizon_mcf/forecasting src/horizon_mcf/allocator src/horizon_mcf/runner
 python scripts/run_benchmarks.py --split validation \
   --controllers Fixed-H0 Fixed-H1 Fixed-H2 Fixed-H3 Fixed-H4 Fixed-H5 \
-  --no-plots --output experiments/results/finals_validation
+  --no-plots --output experiments/results/val_audit_10seed
 python scripts/run_benchmarks.py --split test \
-  --val-phase-csv experiments/results/finals_validation/phase_metrics.csv \
+  --val-phase-csv experiments/results/val_audit_10seed/phase_metrics.csv \
   --output experiments/results/finals_reproduction
 ```
 

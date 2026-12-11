@@ -16,7 +16,7 @@ All decisions below are frozen for the Perceptron Hackathon 2026 build unless ex
 
 ## D2 — Fairness Blend Wording & Rounding Semantics (2026-11-28)
 - **Status:** FROZEN
-- **Decision:** Target shares are formed via the convex combination $\text{share} = 0.2 \cdot p + 0.8 \cdot q$ (where $p$ is the uniform/fair baseline distribution and $q$ is the urgency/demand-weighted distribution), converted to integer fleet targets using largest-remainder rounding. In all documentation, code comments, and presentations, this must be described accurately as a **continuous pre-rounding 20% fairness floor**, **not** a strict post-rounding integer floor.
+- **Decision:** Target shares are formed via the convex combination $\text{share} = 0.2 \cdot p + 0.8 \cdot q$ (where $p$ is the immediate workload share — `(queues + observed_demand)` normalized, falling back to uniform only when total load is 0 — and $q$ is the Stage 1 planner target share, falling back to $p$ if continuous targets sum to 0), converted to integer fleet targets using largest-remainder rounding. In all documentation, code comments, and presentations, this must be described accurately as a **continuous pre-rounding 20% fairness floor**, **not** a strict post-rounding integer floor.
 - **Rationale:** When the available idle fleet is small relative to $N$, $0.2 \cdot p_i \cdot V_{\text{idle}}$ can be less than $1$ vehicle, so largest-remainder rounding may legitimately assign $0$ vehicles to some zones. Accurate wording prevents overclaiming guarantees that discrete rounding cannot uphold.
 
 ---
