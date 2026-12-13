@@ -18,6 +18,12 @@ dist/
 .DS_Store
 Thumbs.db
 
-# Experiment outputs (keep the directory, ignore generated artifacts)
+# Experiment outputs (keep the directory, ignore generated artifacts except the 6 locked Finals folders)
 experiments/results/*
 !experiments/results/.gitkeep
+!experiments/results/finals_test_30seed/
+!experiments/results/finals_long_run_30seed/
+!experiments/results/scalability/
+!experiments/results/stress_analysis/
+!experiments/results/val_audit_10seed/
+!experiments/results/val_long_run_5seed/

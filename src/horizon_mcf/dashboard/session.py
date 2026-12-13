@@ -715,8 +715,8 @@ class LiveDemoSession:
                     f"(queue {h_q} vs {b_q} on {self.baseline})."
                 )
             return (
-                f"1-Step {manual_spike.factor:g}× Spike tested on Zone Z{ez} (t={manual_spike.start_step}) — "
-                f"2-of-3 hysteresis prevents false collapse (Z{ez} at H={eh}, queue {h_q} vs {b_q} on {self.baseline})."
+                f"1-Step {manual_spike.factor:g}× Spike on Zone Z{ez} (t={manual_spike.start_step}) — "
+                f"2-of-3 hysteresis holds Z{ez} at H={eh} on this burst (queue {h_q} vs {b_q} on {self.baseline})."
             )
 
         # 2) Active manual persistent 5x shock
@@ -767,9 +767,9 @@ class LiveDemoSession:
                     f"(waiting queue {h_q} vs {b_q} on {self.baseline})."
                 )
             return (
-                f"1-Step 5× Outlier Spike at t={spike_t} absorbed — "
-                f"2-of-3 hysteresis prevents false collapse (Zone Z{focus_zone} at H={hz}, "
-                f"waiting queue {h_q} vs {b_q} on {self.baseline})."
+                f"1-Step 5× Outlier Spike at t={spike_t} — "
+                f"2-of-3 hysteresis holds Zone Z{focus_zone} at H={hz} on this burst "
+                f"(waiting queue {h_q} vs {b_q} on {self.baseline})."
             )
 
         # 5) Scheduled scenario 5x shock

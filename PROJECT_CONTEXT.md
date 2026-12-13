@@ -2,7 +2,7 @@
 
 Team AlgoRythms · Perceptron Hackathon 2026 Finals · Theme 4, Problem 7 · IIT Bombay × Optiver
 
-The Finals evaluation uses the core tree from **`52d3ff1`**. The frozen checkout passed **206 tests**. Adding the scalability, stress, and offline FastAPI dashboard suites brings the repository to **227 passing tests**, verified on Python 3.11.15. The Finals setup targets Python 3.11.9. [Setup and run commands](README.md)
+The Finals evaluation uses the core tree from **`52d3ff1`** (206 automated tests at the pre-dashboard freeze milestone). Including the scalability, stress, and offline FastAPI dashboard suites, the current repository has **227 automated tests**, verified on Python 3.11.15. The Finals setup targets Python 3.11.9. [Setup and run commands](README.md)
 
 ## Modules
 
