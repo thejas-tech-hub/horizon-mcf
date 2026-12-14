@@ -59,6 +59,7 @@
     },
     2: {
       tone: "crimson",
+      stepDelayMs: 1100,
       caption:
         "Step 2 — 5× Shock Strikes Z0: Error breaches P99 → Trust Ring contracts 5 → 3 → 1 (cutting h=2..5) and Calibration FREEZES so the shock cannot blind the alarm.",
       spotlightCards: ["card-trust-gate"],
@@ -69,6 +70,7 @@
     },
     3: {
       tone: "cyan",
+      stepDelayMs: 900,
       caption:
         "Step 3 — MCF Reroutes & Beats Rival: Calm zones dispatch idle vans into Z0—holding our cyan queue flat while ProportionalGreedy climbs.",
       spotlightCards: ["card-live-race"],
@@ -79,6 +81,7 @@
     },
     4: {
       tone: "violet",
+      stepDelayMs: 900,
       caption:
         "Step 4 — Spike Check: 1-step burst hits Z0 at t=100; 2-of-3 hysteresis holds H=5 on this burst (Evidence tab reports the 2/23 extreme-outlier cost of 3× instant trip).",
       spotlightCards: [],
@@ -111,6 +114,7 @@
   let proofBottomLeftMode = "scaling"; // "scaling" | "stress"
   let isPlaying = false;
   let autoPauseStep = null;
+  let storyStepDelayMs = null;
   let playTimer = null;
   let inFlight = false;
   let stepInFlight = false;
@@ -459,12 +463,16 @@
   }
 
   function getPlaybackDelayMs() {
+    if (storyStepDelayMs !== null) {
+      return storyStepDelayMs;
+    }
     return (SPEED_CONFIGS[playbackSpeed] || SPEED_CONFIGS["0.5"]).stepDelayMs;
   }
 
   function setPlaybackSpeed(speedKey) {
     if (!Object.prototype.hasOwnProperty.call(SPEED_CONFIGS, speedKey)) return;
     playbackSpeed = speedKey;
+    storyStepDelayMs = null;
     const cfg = SPEED_CONFIGS[speedKey];
     document.querySelectorAll("#speed-pills .speed-pill").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.speed === speedKey);
@@ -556,9 +564,10 @@
     }
   }
 
-  function setPlaying(nextPlaying, stopAt = null, initialDelayMs = null) {
+  function setPlaying(nextPlaying, stopAt = null, initialDelayMs = null, stepDelayOverrideMs = null) {
     isPlaying = Boolean(nextPlaying);
     autoPauseStep = isPlaying ? stopAt : null;
+    storyStepDelayMs = isPlaying ? stepDelayOverrideMs : null;
     if (playTimer !== null) {
       clearTimeout(playTimer);
       playTimer = null;
@@ -2298,7 +2307,7 @@
         }
         applyStoryBeatUI(2);
         renderState(state);
-        setPlaying(true, 152, Math.min(getPlaybackDelayMs(), 650));
+        setPlaying(true, 152, STORY_BEATS[2].stepDelayMs, STORY_BEATS[2].stepDelayMs);
       } else if (beatNum === 3) {
         const canContinue =
           latestState &&
@@ -2318,7 +2327,7 @@
           }
           applyStoryBeatUI(3);
           renderState(state);
-          setPlaying(true, 170, Math.min(getPlaybackDelayMs(), 320));
+          setPlaying(true, 170, STORY_BEATS[3].stepDelayMs, STORY_BEATS[3].stepDelayMs);
         } else {
           manualDirty = false;
           let state = await apiCall("/api/preset", "POST", {
@@ -2333,7 +2342,7 @@
           }
           applyStoryBeatUI(3);
           renderState(state);
-          setPlaying(true, 170, Math.min(getPlaybackDelayMs(), 550));
+          setPlaying(true, 170, STORY_BEATS[3].stepDelayMs, STORY_BEATS[3].stepDelayMs);
         }
       } else if (beatNum === 4) {
         manualDirty = false;
@@ -2349,7 +2358,7 @@
         }
         applyStoryBeatUI(4);
         renderState(state);
-        setPlaying(true, 106, Math.min(getPlaybackDelayMs(), 550));
+        setPlaying(true, 106, STORY_BEATS[4].stepDelayMs, STORY_BEATS[4].stepDelayMs);
       }
 
       if (switchedFromOtherTab) {
