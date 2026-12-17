@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080" font-family="Arial, Helvetica, sans-serif">
+<rect x="0" y="0" width="1920" height="1080" rx="0" fill="#09111c"/>
+<text x="70" y="79" font-size="42" font-weight="700" fill="#54d6ff" text-anchor="start">HORIZON-MCF</text>
+<text x="1850" y="79" font-size="28" font-weight="700" fill="#bbccdc" text-anchor="end">ONE SIMULATION STEP</text>
+<rect x="70" y="125" width="1780" height="100" rx="12" fill="#101f30"/>
+<text x="102" y="187" font-size="34" font-weight="700" fill="#f6faff" text-anchor="start">Fleet observations</text>
+<text x="480" y="187" font-size="31" font-weight="400" fill="#bbccdc" text-anchor="start">Observed demand, queues, idle vans, vans in transit, arrival estimates and travel times</text>
+<polyline points="154,225 154,278" fill="none" stroke="#54d6ff" stroke-width="4" stroke-linejoin="round"/>
+<polyline points="141,265 154,279 167,265" fill="none" stroke="#54d6ff" stroke-width="4" stroke-linejoin="round"/>
+<rect x="70" y="289" width="808" height="615" rx="12" fill="#101f30"/>
+<text x="108" y="356" font-size="42" font-weight="700" fill="#54d6ff" text-anchor="start">01    Adaptive planner</text>
+<polyline points="118,420 118,520" fill="none" stroke="#284055" stroke-width="4" stroke-linejoin="round"/>
+<circle cx="118" cy="420" r="9" fill="#54d6ff"/>
+<text x="153" y="430" font-size="32" font-weight="700" fill="#f6faff" text-anchor="start">Multi-lead recursive least squares</text>
+<text x="153" y="471" font-size="26" font-weight="400" fill="#bbccdc" text-anchor="start">Forecast demand one to five steps ahead in each zone.</text>
+<polyline points="118,520 118,620" fill="none" stroke="#284055" stroke-width="4" stroke-linejoin="round"/>
+<circle cx="118" cy="520" r="9" fill="#54d6ff"/>
+<text x="153" y="530" font-size="32" font-weight="700" fill="#f6faff" text-anchor="start">Adaptive Trust Gate</text>
+<text x="153" y="571" font-size="26" font-weight="400" fill="#bbccdc" text-anchor="start">Check past forecast errors for each zone and lead.</text>
+<polyline points="118,620 118,720" fill="none" stroke="#284055" stroke-width="4" stroke-linejoin="round"/>
+<circle cx="118" cy="620" r="9" fill="#54d6ff"/>
+<text x="153" y="630" font-size="32" font-weight="700" fill="#f6faff" text-anchor="start">Trusted horizon</text>
+<text x="153" y="671" font-size="26" font-weight="400" fill="#bbccdc" text-anchor="start">Use the latest reading from the first failed lead on.</text>
+<polyline points="118,720 118,820" fill="none" stroke="#284055" stroke-width="4" stroke-linejoin="round"/>
+<circle cx="118" cy="720" r="9" fill="#54d6ff"/>
+<text x="153" y="730" font-size="32" font-weight="700" fill="#f6faff" text-anchor="start">Adaptive Conformal Inference</text>
+<text x="153" y="771" font-size="26" font-weight="400" fill="#bbccdc" text-anchor="start">Buffer against errors in cumulative demand.</text>
+<circle cx="118" cy="820" r="9" fill="#54d6ff"/>
+<text x="153" y="830" font-size="32" font-weight="700" fill="#f6faff" text-anchor="start">Vehicle targets</text>
+<text x="153" y="871" font-size="26" font-weight="400" fill="#bbccdc" text-anchor="start">Factor in queues, capacity and arrivals weighted by ETA.</text>
+<rect x="1042" y="289" width="808" height="615" rx="12" fill="#101f30"/>
+<text x="1080" y="356" font-size="42" font-weight="700" fill="#5de5b6" text-anchor="start">02    Fair fleet dispatcher</text>
+<polyline points="1090,420 1090,520" fill="none" stroke="#284055" stroke-width="4" stroke-linejoin="round"/>
+<circle cx="1090" cy="420" r="9" fill="#5de5b6"/>
+<text x="1125" y="430" font-size="32" font-weight="700" fill="#f6faff" text-anchor="start">Blend demand shares</text>
+<text x="1125" y="471" font-size="26" font-weight="400" fill="#bbccdc" text-anchor="start">Combine 80% planner share with 20% current workload.</text>
+<polyline points="1090,520 1090,620" fill="none" stroke="#284055" stroke-width="4" stroke-linejoin="round"/>
+<circle cx="1090" cy="520" r="9" fill="#5de5b6"/>
+<text x="1125" y="530" font-size="32" font-weight="700" fill="#f6faff" text-anchor="start">Hamilton rounding</text>
+<text x="1125" y="571" font-size="26" font-weight="400" fill="#bbccdc" text-anchor="start">Use largest remainders to assign every idle van.</text>
+<polyline points="1090,620 1090,720" fill="none" stroke="#284055" stroke-width="4" stroke-linejoin="round"/>
+<circle cx="1090" cy="620" r="9" fill="#5de5b6"/>
+<text x="1125" y="630" font-size="32" font-weight="700" fill="#f6faff" text-anchor="start">Integer min-cost flow</text>
+<text x="1125" y="671" font-size="26" font-weight="400" fill="#bbccdc" text-anchor="start">OR-Tools minimises travel time for fixed zone totals.</text>
+<polyline points="1090,720 1090,820" fill="none" stroke="#284055" stroke-width="4" stroke-linejoin="round"/>
+<circle cx="1090" cy="720" r="9" fill="#5de5b6"/>
+<text x="1125" y="730" font-size="32" font-weight="700" fill="#f6faff" text-anchor="start">Redistribution</text>
+<text x="1125" y="771" font-size="26" font-weight="400" fill="#bbccdc" text-anchor="start">Keep local vans in place and send the rest on routes.</text>
+<circle cx="1090" cy="820" r="9" fill="#5de5b6"/>
+<text x="1125" y="830" font-size="32" font-weight="700" fill="#f6faff" text-anchor="start">Travel and service</text>
+<text x="1125" y="871" font-size="26" font-weight="400" fill="#bbccdc" text-anchor="start">Only vans present in a zone can serve its requests.</text>
+<polyline points="878,820 960,820 960,420 1035,420" fill="none" stroke="#54d6ff" stroke-width="5" stroke-linejoin="round"/>
+<polyline points="1017,406 1036,420 1017,434" fill="none" stroke="#54d6ff" stroke-width="5" stroke-linejoin="round"/>
+<polyline points="1742,906 1742,987 33,987 33,174 65,174" fill="none" stroke="#5de5b6" stroke-width="4" stroke-linejoin="round"/>
+<polyline points="49,161 65,174 49,187" fill="none" stroke="#5de5b6" stroke-width="4" stroke-linejoin="round"/>
+<rect x="312" y="937" width="1190" height="100" rx="12" fill="#09111c"/>
+<text x="907" y="997" font-size="34" font-weight="700" fill="#5de5b6" text-anchor="middle">Update queues and arrival times, then observe the next step.</text>
+</svg>
