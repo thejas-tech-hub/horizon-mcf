@@ -1,101 +1,129 @@
 # HORIZON-MCF
 
-HORIZON-MCF forecasts demand and reallocates idle vehicles across a city. It adjusts how far ahead it plans in each zone as forecast errors change, then uses min-cost flow to route the available fleet.
+HORIZON-MCF simulates a delivery fleet, decides how far to trust each zone’s demand forecasts and uses min-cost flow to move idle vans where they can help.
 
-**Team AlgoRythms** · Thejas J, Abhijith Bhat, Dhul Kifl
+**Team AlgoRythms** · Thejas J, Abhijith Bhat and Dhul Kifl
 
-**Perceptron Hackathon 2026 Finals** · Theme 4, Problem 7 · Dynamic Multi-Agent Resource Allocation · IIT Bombay × Optiver · December 15–18, 2026
+**Perceptron Hackathon 2026 finalists** · IIT Bombay × Optiver · Theme 4, Problem 7 · Dynamic Multi-Agent Resource Allocation
 
-## Two-stage architecture
+![In the live simulator, a fivefold demand-rate shock cuts zone 6’s trusted horizon from five steps to zero. The dispatcher sends 18 vans and the queue falls as they arrive.](docs/assets/github-preview.gif)
 
-1. **Forecast and set targets.** Online recursive least squares (RLS) predicts each zone’s next five steps. The trust gate starts at $H=0$ and earns trust one lead at a time as forecast errors mature. It can reach $H=5$ at step 25 under the default 20-sample warm-up. Beyond the trusted horizon, the planner uses the latest observation. Adaptive Conformal Inference (ACI) adds a buffer for cumulative demand errors. The target uses a stationary-normalized discounted mean, spreads the queue and buffer over the planning window, and credits incoming vehicles in proportion to the time they can serve after their ETA.
-2. **Round targets and route vehicles.** The dispatcher blends a 20% immediate workload share with an 80% planner share, then uses Hamilton largest-remainder rounding to assign the exact idle fleet. The **continuous pre-rounding 20% fairness floor** is relative to the workload share. A small quota can round to zero vehicles. OR-Tools finds the minimum total nominal travel time conditional on the rounded destination totals and current idle supplies.
+## Why the forecast matters
 
-The PettingZoo simulator has eight to ten zones, one- to four-step nominal transit times, and noisy Poisson demand. Compound scenarios also sample one-step transit delays. Policies consume `FleetObservation`. Trusted evaluators can read the ground-truth snapshot through `current_state` or `step_dispatch()`.
+A van leaving one neighbourhood cannot serve orders on the way to another. Move too early and a one-off spike can leave the wrong zone short. Wait too long and a sustained surge builds a queue.
 
-Stage 3 Residual PPO and NYC Taxi replay were intentionally deferred under D7 as disciplined scope, schedule, and runtime-stability decisions so Finals engineering focused strictly on locked 30-seed Stage 1–2 validation, controlled ablations, and deterministic offline reliability. [Frozen design decisions](docs/decisions.md)
+In the preview, **56 vans serve eight zones**. Zone 6 suddenly receives requests at five times its usual Poisson rate. The next observation is far outside the one-step forecast’s usual error range. The planner switches to the latest observation in that zone while the other zones keep their own forecasts. The dispatcher sends 18 vans, but even the fastest take a step to arrive.
 
-## Locked 30-seed Finals evidence
+## How a dispatch decision works
 
-The held-out protocol freezes the core tree at commit `52d3ff1` and evaluates `TEST_SEEDS = 1000..1029` across six pre-registered scenarios (**178/180 paired seed wins vs. ProportionalGreedy, 98.9%**). Provenance note: `finals_long_run_30seed/raw_episodes.csv` (and the supplementary scalability/stress CSVs) record `git_commit=1b4f55a`, which has a completely empty core diff against `52d3ff1` (`git diff --exit-code 52d3ff1..1b4f55a -- src/horizon_mcf/contracts.py src/horizon_mcf/simulator src/horizon_mcf/forecasting src/horizon_mcf/allocator src/horizon_mcf/runner`), confirming byte-identical frozen-core execution across all locked results. The table reports paired episode fulfilment against ProportionalGreedy from the frozen checkout. Wins count strict improvements, and p-values are two-sided unadjusted paired Wilcoxon signed-rank tests.
+![Two-stage dispatch loop. Fleet observations feed the adaptive planner, which passes vehicle targets to the fair dispatcher. Travel and service update queues for the next step.](docs/assets/architecture.svg)
 
-| Scenario | HORIZON-MCF wins | Wilcoxon p |
-|---|---:|---:|
-| Stable | 30/30 (100%) | 1.86 × 10⁻⁹ |
-| Drift | 30/30 (100%) | 1.86 × 10⁻⁹ |
-| Shock | 30/30 (100%) | 1.86 × 10⁻⁹ |
-| Shock in drift | 30/30 (100%) | 1.86 × 10⁻⁹ |
-| False alarm | 29/30 (96.7%) | 3.73 × 10⁻⁹ |
-| Long run | 29/30 (96.7%) | 3.73 × 10⁻⁹ |
+1. **Forecast and check trust.** Each zone has five online recursive least squares models, one per lead. As observations arrive, the [Trust Gate](src/horizon_mcf/forecasting/trust_gate.py) scores earlier forecasts against rolling error thresholds. Each lead needs 20 matured errors. Trust starts at zero and can reach five steps at step 25. If lead three fails, only leads one and two count. The planner uses the latest reading for the remaining three.
+2. **Set targets.** [Adaptive Conformal Inference](src/horizon_mcf/forecasting/targets.py) adds a buffer for cumulative demand errors. The planner normalises discounted demand by the sum of its weights, spreads the queue and buffer over the planning window, and accounts for service capacity. A van arriving at step *j* within a window of length *H* earns (*H* − *j* + 1) / *H* of a van’s capacity.
+3. **Round and route.** The [dispatcher](src/horizon_mcf/allocator/) blends 80% planner share with 20% immediate workload share. The fairness floor applies **before rounding**. Hamilton’s largest-remainder method assigns the exact idle fleet and can give a small quota zero vans. OR-Tools minimises total nominal travel time for those fixed destination totals and idle supplies.
 
-- **Common-dispatcher comparison.** On the sustained shock, HORIZON-MCF’s mean queue slope was **0.0173 requests per step** versus **0.1354** for ProportionalMCF, a **7.8×** reduction. Mean Jain fairness across the six scenarios ranged from **0.9518 to 0.9844** versus **0.8643 to 0.9125**. Both policies use the same routing optimizer and Hamilton rounding, so this comparison captures the effect of their different vehicle targets under common routing.
-- **Shock recovery.** Recovery averaged **79.4 steps among the 70% of HORIZON-MCF episodes that recovered**. CUSUMReset averaged **122.8 steps (57% recovered)**, Fixed-H5 **91.3 (63%)**, and FastRLS **133.0 (60%)**. MaxMinFairShare recovered in **3%** of episodes. Unrecovered episodes are right-censored.
-- **Long-run false alarms.** In the post-warm-up period before the first shock of the 5,000-step scenario, the gate’s mean false-alarm rate was **0.140%** versus **0.710%** for CUSUMReset, about **5.06× lower**.
-- **Coverage and phase performance.** Mean empirical ACI coverage by scenario was **90.06%–90.22%** against a 90% target. The team’s locked phase analysis reported **21 of 23 phases** passing the two-percentage-point non-inferiority margin against the Fixed-H policy selected for each phase on validation seeds. The two misses were the one-step outlier phases in `false_alarm`.
+The [PettingZoo simulator](src/horizon_mcf/simulator/) supports seeded Poisson demand, queues, one-to-four-step nominal trips and optional one-step delays. Controllers receive read-only [FleetObservation](src/horizon_mcf/contracts.py) data. The evaluator uses actual demand for service and scoring. A separate clairvoyant reference has access to scheduled expected rates.
 
-## Setup
+[Step-by-step state contract](docs/state_contract.md) · [Design decisions D1–D8](docs/decisions.md)
 
-Use **Python 3.11.9** for the Finals setup. With that version installed as `python3.11`, run from the repository root.
+## Quick start
+
+Use Python 3.11. The Finals setup targeted 3.11.9. These commands were also checked on 3.11.15 on macOS.
 
 ```bash
-python3.11 --version
+git clone https://github.com/thejas-tech-hub/horizon-mcf.git
+cd horizon-mcf
 python3.11 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 python -m pip install -e .
-pytest -v
-```
-
-## Run the evaluations
-
-### Held-out benchmarks
-
-Verify the frozen core and confirm the locked validation artifacts used to select each phase’s Fixed-H comparator: `experiments/results/val_audit_10seed/` (five standard regimes, validation seeds `0..9`) and `experiments/results/val_long_run_5seed/` (`long_run`, validation seeds `0..4`). To regenerate a fresh validation table or run a fresh held-out reproduction across the five standard scenarios:
-
-```bash
-git diff --exit-code 52d3ff1 -- src/horizon_mcf/contracts.py src/horizon_mcf/simulator src/horizon_mcf/forecasting src/horizon_mcf/allocator src/horizon_mcf/runner
-python scripts/run_benchmarks.py --split validation \
-  --controllers Fixed-H0 Fixed-H1 Fixed-H2 Fixed-H3 Fixed-H4 Fixed-H5 \
-  --no-plots --output experiments/results/val_audit_10seed
-python scripts/run_benchmarks.py --split test \
-  --val-phase-csv experiments/results/val_audit_10seed/phase_metrics.csv \
-  --output experiments/results/finals_reproduction
-```
-
-### Isolated scalability
-
-This measures Stage 1, Stage 2, and total decision latency at $N=8, 15, 30, 50, 100$ on synthetic fleet snapshots. Each city has 30 warm-up steps and 100 timed steps. Results include p50, p95, and exact integer flow conservation.
-
-```bash
-python scripts/run_scalability.py --output experiments/results/scalability
-```
-
-The output directory contains `scalability_results.csv`, `scalability_summary.md`, and a 300-DPI `scalability_latency.png`.
-
-### Supplementary Stress Analysis
-
-The stale-forecast shock and tight-capacity spatial inversion use seeds **2000..2014**, separate from the six locked Finals scenarios. The report includes paired 95% Student-t intervals, Wilcoxon p-values, post-shock fulfilment, queue slope, Jain’s index, and recovery.
-
-```bash
-python scripts/run_stress_analysis.py --output experiments/results/stress_analysis
-```
-
-The output directory contains `stress_results.csv`, `stress_summary.md`, and a 300-DPI `stress_comparison.png`. On the stale-forecast run the gate reached $H=0$ within ten steps on all 15 seeds. HORIZON-MCF and Fixed-H5 both recovered on 0 of 15 seeds, with post-shock fulfilment of 99.5606% and 99.6623%, respectively.
-
-## Offline FastAPI Mission-Control Demo
-
-After running `python -m pip install -r requirements.txt` (and `python -m pip install -e .`), launch the 100% offline FastAPI Mission-Control web app from the repository root:
-
-```bash
 python scripts/run_demo.py
 ```
 
-For headless environments or custom ports without auto-opening a browser tab:
+The FastAPI dashboard opens at `http://127.0.0.1:8000`. Once installed, it runs offline with local Plotly assets. To skip automatic browser launch, run `python scripts/run_demo.py --no-browser --port 8000`. Stop the server with Ctrl+C.
+
+### Try the dashboard
+
+- **Replay the preview.** In **Live Prototype**, choose **1. Calm**, select **Z6** and click **Inject Shock**. At dashboard step 47 the five trust arcs go dark. Follow the arrows and use **+1** to watch the backlog change. The 5× multiplier applies to the arrival rate. Individual samples vary.
+- **Try a short burst.** Reset, choose a zone and click **Inject Spike** for a one-step 4× rate change. The guided **Spike Check** uses a separate preset. **Next Step** walks through all four guided scenes.
+- **Compare policies.** Change the **Live Race** dropdown. The demo replays the same seed and injections for the selected baseline. Compare the entire queue trace, including the initial cost of moving vans.
+- **Inspect a decision.** Open **Trust X-Ray** for forecast errors, thresholds, trusted steps, the uncertainty buffer and target calculation. **Benchmark Evidence** shows the recorded experiments, including scaling and stress results.
+
+## Held-out simulation results
+
+HORIZON-MCF achieved higher episode fulfilment than ProportionalGreedy in **178 of 180 matched scenario–seed pairs**, with two ties. A win counts any strict improvement. The mean difference shows its size in percentage points (pp).
+
+| Scenario | Wins / pairs | Mean gain (pp) | Wilcoxon p |
+|---|---:|---:|---:|
+| Stable | 30 / 30 | +0.200 | 1.86 × 10⁻⁹ |
+| Drift | 30 / 30 | +0.150 | 1.86 × 10⁻⁹ |
+| Shock | 30 / 30 | +0.416 | 1.86 × 10⁻⁹ |
+| Shock in drift | 30 / 30 | +0.092 | 1.86 × 10⁻⁹ |
+| False alarm | 29 / 30 | +0.173 | 3.73 × 10⁻⁹ |
+| Long run | 29 / 30 | +0.012 | 3.73 × 10⁻⁹ |
+
+The [five standard scenarios](experiments/results/finals_test_30seed/raw_episodes.csv) and [5,000-step long run](experiments/results/finals_long_run_30seed/raw_episodes.csv) each use seeds 1000–1029. The paired signed-rank tests are two-sided and unadjusted, with zero differences removed. The preview uses seed 42 and a manual injection, separate from these tests.
+
+- **Same routing solver, different targets.** In the sustained shock, the mean whole-episode queue slope was 0.0173 requests per step for HORIZON-MCF and 0.1354 for ProportionalMCF. The latter slope was 7.8 times as steep. Across scenarios, mean Jain fairness ranged from 0.9518 to 0.9844 and 0.8643 to 0.9125 respectively.
+- **Recovery.** HORIZON-MCF recovered in 70% of sustained-shock runs, averaging 79.4 steps among those that recovered. Fixed-H5 recovered in 63% (91.3 steps), CUSUMReset in 57% (122.8), FastRLS in 60% (133.0) and MaxMinFairShare in 3%. Unrecovered episodes are right-censored. The [runner](src/horizon_mcf/runner/loop.py) requires three consecutive steps within two percentage points of the pre-shock baseline or better.
+- **Calibration.** Scenario means for empirical ACI coverage ranged from 90.06% to 90.22% against a 90% target. This measures uncertainty coverage. In the long run before the first shock, the post-warm-up false-alarm rate averaged 0.140% versus 0.710% for CUSUMReset.
+- **Phase checks.** The [standard](experiments/results/finals_test_30seed/central_claim_report.csv) and [long-run](experiments/results/finals_long_run_30seed/central_claim_report.csv) reports show 21 of 23 phases meeting the two-percentage-point non-inferiority margin against validation-selected Fixed-H policies. Both misses were one-step outliers in `false_alarm`.
+
+### Scaling and stress tests
+
+**[Isolated timing](experiments/results/scalability/scalability_summary.md).** On Windows AMD64 with Python 3.11.9, p95 planning plus dispatch time rose from 1.61 ms at 8 zones and 48 vehicles to 30.46 ms at 100 zones and 600 vehicles. Each of five sizes used seed 42, 30 warm-ups and 100 timed decisions on synthetic observations. No conservation violations were recorded. Timings depend on hardware and exclude observation generation, full simulator steps and dashboard rendering.
+
+**[Supplementary stress](experiments/results/stress_analysis/stress_summary.md).** Seeds 2000–2014 used 350 steps with a change at step 150. With stale forecasts, trust in the affected zone fell to zero within ten steps on all 15 seeds. Post-shock fulfilment averaged 99.5606% versus 99.6623% for Fixed-H5 (paired Wilcoxon p = 0.465). Neither recovered on any seed. With a tight-capacity spatial inversion, both recovered on all 15 seeds.
+
+## Reproduce the evaluation
+
+Run `python -m pytest -v` from the activated environment. The [standard validation](experiments/results/val_audit_10seed/phase_metrics.csv) seeds 0–9 and [long-run validation](experiments/results/val_long_run_5seed/phase_metrics.csv) seeds 0–4 select the Fixed-H comparator per phase. Keep held-out seeds separate from development.
+
+The Finals core was frozen at `52d3ff1`. The long-run test and stress CSVs record `1b4f55a`, which has the same core. D8 also attributes scaling to that revision, although the [timing CSV](experiments/results/scalability/scalability_results.csv) has no commit column. Check the core against your checkout and the later revision in Bash or Zsh.
 
 ```bash
-python scripts/run_demo.py --no-browser --port 8000
+core=(src/horizon_mcf/{contracts.py,simulator,forecasting,allocator,runner})
+git diff --exit-code 52d3ff1 -- "${core[@]}"
+git diff --exit-code 52d3ff1 1b4f55a -- "${core[@]}"
 ```
 
-Open `http://127.0.0.1:8000` locally. All assets—including `plotly.min.js` served directly from the installed Python `plotly` package and the inline SVG favicon—run 100% offline with zero external network requests across three views: **Live Prototype**, **Trust X-Ray**, and **Benchmark Evidence**.
+<details>
+<summary>Run fresh experiments outside the locked result directories (Bash)</summary>
 
-See the [project status ledger](PROJECT_CONTEXT.md) for module owners and evaluation status.
+The full suite includes 5,000-step episodes and can take considerable time. Run from the repository root. These commands create a new temporary output directory and use the bundled validation tables for test comparisons.
+
+```bash
+out=$(mktemp -d)
+echo "$out"
+standard="stable drift shock shock_in_drift false_alarm"
+python scripts/run_benchmarks.py --split validation --scenarios $standard \
+  --controllers Fixed-H0 Fixed-H1 Fixed-H2 Fixed-H3 Fixed-H4 Fixed-H5 \
+  --no-plots --output "$out/validation"
+python scripts/run_benchmarks.py --split validation --scenarios long_run --num-seeds 5 \
+  --controllers Fixed-H0 Fixed-H1 Fixed-H2 Fixed-H3 Fixed-H4 Fixed-H5 \
+  --no-plots --output "$out/validation-long"
+python scripts/run_benchmarks.py --split test --scenarios $standard \
+  --val-phase-csv experiments/results/val_audit_10seed/phase_metrics.csv \
+  --output "$out/test"
+python scripts/run_benchmarks.py --split test --scenarios long_run \
+  --val-phase-csv experiments/results/val_long_run_5seed/phase_metrics.csv \
+  --output "$out/test-long"
+python scripts/run_scalability.py --output "$out/scaling"
+python scripts/run_stress_analysis.py --output "$out/stress"
+```
+
+</details>
+
+## Limitations and future work
+
+The evidence comes from synthetic cities. Real travel times, driver constraints and demand noise could change the results. A single bad lead can shorten the horizon even when later forecasts would help. The flow solver optimises the current dispatch for fixed targets. Future evaluation could test real trip traces and multi-step routing. Residual PPO and NYC Taxi replay were deferred under D7.
+
+## Contributors
+
+| Team AlgoRythms | Contributions |
+|---|---|
+| Thejas J | Contracts, fairness and min-cost flow, integration runner and paired evaluation |
+| Abhijith Bhat | Fleet simulation, Poisson demand, scenario calibration, rule-based baselines, clairvoyant reference, observation isolation, scaling, stress tests and documentation |
+| Dhul Kifl | Multi-lead forecasting, Trust Gate, conformal buffer, vehicle targets and offline dashboard |
+
+See the [project status ledger](PROJECT_CONTEXT.md) for module ownership and evaluation scope.
